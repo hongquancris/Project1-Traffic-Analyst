@@ -125,6 +125,7 @@ class TrafficDemoApp:
         self.last_frame_size = (1280, 720)
         self.last_scale_box = (0, 0, 1280, 720)
         self.open_editor_requested = False
+        self.status_banner_state = None
 
         self._build_layout()
         self.refresh_video_list()
@@ -397,6 +398,10 @@ class TrafficDemoApp:
     def _draw_placeholder_if_idle(self):
         if self.active_video_path is not None:
             return
+        if self.status_banner_state is not None:
+            title, subtitle, detail, title_color = self.status_banner_state
+            self._draw_status_screen(title, subtitle, detail, title_color)
+            return
         self.video_canvas.delete("all")
         cw = max(200, self.video_canvas.winfo_width())
         ch = max(200, self.video_canvas.winfo_height())
@@ -556,10 +561,11 @@ class TrafficDemoApp:
             except queue.Empty:
                 break
 
-    def play_video(self, video_path, force_auto_recalib=False):
+    def play_video(self, video_path):
         if not os.path.exists(video_path):
             return
         self._stop_worker()
+        self.status_banner_state = None
 
         self.active_video_path = video_path
         self._update_active_card_style()
@@ -573,22 +579,65 @@ class TrafficDemoApp:
 
         v_name = os.path.basename(video_path)
         self.kpi_video.configure(text=v_name)
-        self.progress_lbl.configure(text=f"Đang khởi tạo {v_name}...")
+        self.progress_lbl.configure(text=f"Đang khởi tạo {v_name}...", fg=THEME["text_secondary"])
 
         self.worker_thread = threading.Thread(
             target=self._video_worker,
-            args=(video_path, force_auto_recalib),
+            args=(video_path,),
             daemon=True,
         )
         self.worker_thread.start()
 
     def restart_current_video(self):
         if self.active_video_path:
-            self.play_video(self.active_video_path, force_auto_recalib=False)
+            self.play_video(self.active_video_path)
 
     def auto_rebuild_current_lanes(self):
-        if self.active_video_path:
-            self.play_video(self.active_video_path, force_auto_recalib=True)
+        """
+        Tắt hẳn video đang chạy, hiển thị màn hình thông báo đang tự động dò làn đường,
+        và sau khi dò xong giữ ở trạng thái dừng (bắt buộc người dùng click chọn lại video để phát).
+        """
+        target_video = self.active_video_path
+        if not target_video or not os.path.exists(target_video):
+            return
+
+        # 1. Tắt hoàn toàn video đang chạy và hủy trạng thái đang phát
+        self._stop_worker()
+        self.active_video_path = None
+        self.last_raw_frame = None
+        self._update_active_card_style()
+
+        # Vô hiệu hóa các nút điều khiển phát video vì video đã bị tắt
+        self.btn_pause.configure(text="Tạm dừng", state=tk.DISABLED)
+        self.btn_restart.configure(state=tk.DISABLED)
+        self.btn_edit_lanes.configure(state=tk.DISABLED)
+        self.btn_auto_lanes.configure(state=tk.DISABLED)
+
+        # Reset bảng chỉ số KPI
+        v_name = os.path.basename(target_video)
+        self.kpi_video.configure(text="Đã tắt video (Đang dò làn)")
+        self.kpi_status.configure(text="AUTO DETECTING", fg="#58a6ff")
+        self.kpi_vehicles.configure(text="0 xe | 0.0 PCU")
+        self.kpi_speed.configure(text="-- km/h")
+        self.kpi_alerts.configure(text="0 vi phạm", fg="#8b949e")
+
+        init_msg = f"Video '{v_name}' đã được tắt. Đang tự động dò làn đường..."
+        self.progress_lbl.configure(text=init_msg, fg="#58a6ff")
+        self._draw_status_screen(
+            title="ĐANG TỰ ĐỘNG DÒ LÀN ĐƯỜNG...",
+            subtitle=f"Video '{v_name}' đã tắt để quét mặt đường & quỹ đạo xe. Vui lòng đợi trong giây lát...",
+            detail="Khởi tạo trình quét...",
+            title_color="#58a6ff",
+        )
+
+        # 2. Chạy tiến trình chỉ dò làn & lưu cấu hình (KHÔNG tự phát lại video)
+        self.stop_event.clear()
+        self.worker_thread = threading.Thread(
+            target=self._auto_detect_only_worker,
+            args=(target_video,),
+            daemon=True,
+        )
+        self.worker_thread.start()
 
     def toggle_pause(self):
         if self.pause_event.is_set():
@@ -629,7 +678,73 @@ class TrafficDemoApp:
             except queue.Full:
                 pass
 
-    def _video_worker(self, video_path, force_auto_recalib=False):
+    def _auto_detect_only_worker(self, video_path):
+        """
+        Luồng chạy độc lập khi người dùng bấm 'Tự dò lại làn (Auto)':
+        Chỉ quét & tự động tìm làn rồi lưu cấu hình, TUYỆT ĐỐI KHÔNG tự mở lại video.
+        """
+        v_name = os.path.basename(video_path)
+        try:
+            detector = self._get_detector()
+        except Exception as exc:
+            self._push_ui_payload({"type": "error", "message": f"Lỗi nạp model YOLO: {exc}"})
+            return
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            self._push_ui_payload({"type": "error", "message": f"Không mở được {video_path}"})
+            return
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        cap.release()
+
+        cfg = load_video_config(video_path)
+        old_lanes = cfg.get("lanes", [])
+        target_k = len(old_lanes) if old_lanes else 3
+
+        def on_prog(done_f, total_f, n_pts):
+            if self.stop_event.is_set():
+                return
+            self._push_ui_payload({
+                "type": "auto_detect_progress",
+                "video_name": v_name,
+                "text": f"Đang quét mặt đường & quỹ đạo xe: {done_f}/{total_f} frames ({n_pts} mẫu thu thập)...",
+            })
+
+        pre = run_precalibration(
+            video_path,
+            detector,
+            fps,
+            existing_alpha=cfg.get("alpha"),
+            max_scan_frames=180,
+            progress_cb=on_prog,
+        )
+        if self.stop_event.is_set():
+            return
+
+        auto_lanes = build_lanes_from_trajectories(
+            pre["traj_points"],
+            pre["traj_vectors"],
+            pre["preview_frame"].shape,
+            num_lanes=target_k,
+            bg_frame=pre["median_bg"],
+        )
+        updates = {
+            "alpha": cfg.get("alpha") if cfg.get("alpha") is not None else pre["alpha"],
+            "lanes": auto_lanes,
+        }
+        if pre["slope"] is not None and pre["intercept"] is not None:
+            updates["slope"] = round(pre["slope"], 8)
+            updates["intercept"] = round(pre["intercept"], 6)
+
+        save_video_config(video_path, updates)
+        self._push_ui_payload({
+            "type": "auto_detect_done",
+            "video_path": video_path,
+            "video_name": v_name,
+            "num_lanes": len(auto_lanes),
+        })
+
+    def _video_worker(self, video_path):
         try:
             detector = self._get_detector()
         except Exception as exc:
@@ -647,14 +762,14 @@ class TrafficDemoApp:
         cfg = load_video_config(video_path)
         lanes = cfg.get("lanes", [])
 
-        # Nếu video chưa có cấu hình làn (như traffic4.mp4) hoặc bấm Tự dò lại làn -> Quét ngầm & Tự dựng làn luôn!
-        if force_auto_recalib or not lanes:
+        # Nếu mở một video mới tinh chưa từng có cấu hình làn -> tự động quét lần đầu để có làn chạy
+        if not lanes:
             def on_prog(done_f, total_f, n_pts):
                 if self.stop_event.is_set():
                     return
                 self._push_ui_payload({
                     "type": "calib_progress",
-                    "text": f"Đang tự động quét quỹ đạo & dò vạch làn: {done_f}/{total_f} frames ({n_pts} mẫu)...",
+                    "text": f"Đang tự động quét quỹ đạo & dò vạch làn lần đầu: {done_f}/{total_f} frames ({n_pts} mẫu)...",
                 })
 
             pre = run_precalibration(
@@ -668,12 +783,11 @@ class TrafficDemoApp:
             if self.stop_event.is_set():
                 return
 
-            target_k = len(lanes) if lanes else 3
             auto_lanes = build_lanes_from_trajectories(
                 pre["traj_points"],
                 pre["traj_vectors"],
                 pre["preview_frame"].shape,
-                num_lanes=target_k,
+                num_lanes=3,
                 bg_frame=pre["median_bg"],
             )
             updates = {
@@ -813,8 +927,41 @@ class TrafficDemoApp:
             if m_type == "frame":
                 latest_frame_item = item
             elif m_type == "calib_progress":
-                self.progress_lbl.configure(text=item["text"])
-                self._draw_loading_banner(item["text"])
+                self.progress_lbl.configure(text=item["text"], fg="#58a6ff")
+                self._draw_status_screen(
+                    title="ĐANG TỰ ĐỘNG HIỆU CHUẨN & TÌM LÀN ĐƯỜNG...",
+                    subtitle="Đang phân tích luồng giao thông lần đầu cho video...",
+                    detail=item["text"],
+                    title_color="#58a6ff",
+                )
+            elif m_type == "auto_detect_progress":
+                v_name = item["video_name"]
+                self.progress_lbl.configure(text=item["text"], fg="#58a6ff")
+                self._draw_status_screen(
+                    title="ĐANG TỰ ĐỘNG DÒ LÀN ĐƯỜNG...",
+                    subtitle=f"Video '{v_name}' đã được tắt để quét mặt đường & quỹ đạo xe.",
+                    detail=item["text"],
+                    title_color="#58a6ff",
+                )
+            elif m_type == "auto_detect_done":
+                v_path = item["video_path"]
+                v_name = item["video_name"]
+                n_lanes = item["num_lanes"]
+                if v_path in self.card_widgets:
+                    self.card_widgets[v_path]["badge"].configure(
+                        text=f"✓ Đã cấu hình ({n_lanes} làn)",
+                        fg="#3fb950",
+                    )
+                self.kpi_video.configure(text="Chưa mở video")
+                self.kpi_status.configure(text="READY", fg="#3fb950")
+                done_msg = f"Đã tự động dò xong {n_lanes} làn cho '{v_name}'. Click vào video bên trái để mở lại."
+                self.progress_lbl.configure(text=done_msg, fg="#3fb950")
+                self._draw_status_screen(
+                    title=f"ĐÃ TỰ ĐỘNG DÒ XONG {n_lanes} LÀN ĐƯỜNG CHO '{v_name}'",
+                    subtitle="Cấu hình làn đường mới đã được lưu thành công.",
+                    detail=f"👉 Để chạy video '{v_name}', vui lòng click chọn lại video đó ở danh sách bên trái.",
+                    title_color="#3fb950",
+                )
             elif m_type == "config_saved":
                 v_path = item["video_path"]
                 n_lanes = item["num_lanes"]
@@ -826,7 +973,7 @@ class TrafficDemoApp:
             elif m_type == "error":
                 self.progress_lbl.configure(text=item["message"], fg=THEME["red"])
 
-        if latest_frame_item is not None:
+        if latest_frame_item is not None and self.active_video_path is not None:
             self._render_to_canvas(latest_frame_item)
 
         if self.open_editor_requested and self.last_raw_frame is not None and self.active_video_path:
@@ -850,24 +997,53 @@ class TrafficDemoApp:
 
         self.root.after(15, self._poll_ui_queue)
 
-    def _draw_loading_banner(self, message):
+    def _draw_status_screen(self, title, subtitle, detail="", title_color="#58a6ff"):
+        self.status_banner_state = (title, subtitle, detail, title_color)
         self.video_canvas.delete("all")
-        cw = max(200, self.video_canvas.winfo_width())
-        ch = max(200, self.video_canvas.winfo_height())
+        cw = max(240, self.video_canvas.winfo_width())
+        ch = max(220, self.video_canvas.winfo_height())
+
+        box_w = min(cw - 60, 760)
+        box_h = 165
+        x0 = (cw - box_w) // 2
+        y0 = (ch - box_h) // 2
+        self.video_canvas.create_rectangle(
+            x0,
+            y0,
+            x0 + box_w,
+            y0 + box_h,
+            fill="#131922",
+            outline="#2b3648",
+            width=2,
+        )
         self.video_canvas.create_text(
             cw // 2,
-            ch // 2 - 10,
-            text="ĐANG TỰ ĐỘNG HIỆU CHUẨN & TÌM LÀN ĐƯỜNG...",
-            fill="#58a6ff",
+            y0 + 42,
+            text=title,
+            fill=title_color,
             font=("Segoe UI", 13, "bold"),
+            width=box_w - 40,
+            justify=tk.CENTER,
         )
         self.video_canvas.create_text(
             cw // 2,
-            ch // 2 + 20,
-            text=message,
-            fill="#c9d1d9",
+            y0 + 84,
+            text=subtitle,
+            fill="#e6edf3",
             font=("Segoe UI", 10),
+            width=box_w - 40,
+            justify=tk.CENTER,
         )
+        if detail:
+            self.video_canvas.create_text(
+                cw // 2,
+                y0 + 124,
+                text=detail,
+                fill="#8b949e",
+                font=("Segoe UI", 10, "bold"),
+                width=box_w - 40,
+                justify=tk.CENTER,
+            )
 
     def _render_to_canvas(self, item):
         rgb = item["rgb"]

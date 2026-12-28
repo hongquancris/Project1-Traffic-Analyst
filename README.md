@@ -9,15 +9,14 @@ Hệ thống phân tích giao thông thông minh từ camera góc cao sử dụn
    - Tách đồng thời cả **vạch sơn trắng & vạch sơn vàng** bằng Top-Hat + HLS kết hợp mặt nạ mặt đường (Road Hull Mask) và nền sạch đã xóa vùng bounding box xe.
    - Tự động phát hiện **đường đôi 2 chiều / dải phân cách cứng (con lươn)** để tách cụm làn độc lập, không kẻ làn đè lên con lươn.
    - Cắt đa giác làn theo khung hình (**Sutherland-Hodgman Viewport Clipping**) giúp các làn ngoài cùng ôm sát mép video không bị méo góc.
-2. **Công cụ chỉnh & kẻ làn nâng cao (Lane Studio)**:
-   - `[a]`: Thêm làn mới kế bên mà giữ nguyên các làn đã căn chỉnh.
-   - `[c]` hoặc `Double-Click`: Chia đôi làn đang trỏ chuột.
-   - `[d]`: Xóa làn đang trỏ chuột.
-   - `[m]`: Bật/tắt chế độ **Magnet Snap** tự động hít đỉnh vào tâm vạch sơn.
-   - `[p]`: Xem trực tiếp lớp mặt nạ vạch sơn; `[z]`: Hoàn tác (**Undo** 30 bước).
+2. **Công cụ chỉnh & kẻ làn 100% Thuần Chuột (Pure-Click Lane Studio)**:
+   - Thanh công cụ trực quan tích hợp sẵn các nút bấm chuột: **`+ Draw 4-Click`** (click 4 góc bất kỳ trên đường để tự kẻ làn mới), **`+ Add Adjacent`** (thêm làn kế bên), **`Split Lane`** (click để chia đôi làn), **`Delete Lane`** (click xóa làn), **`Undo`**, **`Clear All`**, **`SAVE LANES`** / **`Cancel`**.
+   - Các nút bật/tắt nhanh bằng chuột: **`Snap: ON/OFF`** (hít tự động vào tâm vạch sơn), **`Edges: LINKED/FREE`**, **`Paint Mask`**, **`Clean BG`**, **`Auto +/- 1 Lane`**.
+   - Click trái giữa làn để đảo chiều mũi tên, kéo chấm vàng để chỉnh đỉnh, giữ chuột phải kéo di chuyển cả làn.
 3. **Giao diện Live Demo trực quan (`demo_app.py`)**:
    - Màn hình chính hiển thị danh sách toàn bộ video hiện có trong `data/` kèm ảnh thumbnail, độ phân giải, FPS và trạng thái cấu hình làn.
    - Click vào bất kỳ video nào để chạy nhận diện phương tiện, hiển thị vạch làn nét đứt phối cảnh, huy hiệu tốc độ từng làn, mật độ PCU và cảnh báo xe đi ngược chiều theo thời gian thực.
+   - Khi nhấn **`Tự dò lại làn (Auto)`**, video đang chạy sẽ tự động tắt và chuyển sang màn hình thông báo tiến độ dò làn; sau khi dò xong hệ thống giữ trạng thái dừng cho tới khi người dùng chủ động click mở lại video.
 
 ## Cách chạy
 

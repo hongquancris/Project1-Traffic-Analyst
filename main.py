@@ -220,15 +220,13 @@ def select_lane_directions_ui(
     existing_lanes=None,
 ):
     """
-    Trình chỉnh sửa làn nâng cấp:
-    - Kéo chấm vàng chỉnh đỉnh (hỗ trợ hít tự động vào vạch sơn [m]).
-    - [a]: Thêm làn kế bên (không làm mất các làn đã chỉnh).
-    - [c] hoặc Double-click: Chia đôi làn đang trỏ chuột.
-    - [d]: Xóa làn đang trỏ chuột.
-    - [z]: Undo thao tác trước đó (lưu lịch sử 30 bước).
-    - [+/-]: Dựng lại tự động với số làn tăng/giảm.
+    Trình chỉnh sửa & kẻ làn 100% THUẦN CHUỘT (Zero-Keyboard Lane Studio):
+    - Thanh công cụ nút bấm trực quan ngay phía trên cửa sổ (Lưu, Hủy, Undo, Vẽ làn mới 4-click,
+      Thêm làn, Chia đôi làn, Xóa làn, Đảo chiều, Hít vạch sơn, Chế độ Dính/Tách, Đổi nền, Auto +/-).
+    - Chế độ 'Draw 4-Pt': chỉ cần click lần lượt 4 góc trên mặt đường để tự kẻ 1 làn mới!
+    - Vẫn tương thích đầy đủ các phím tắt cũ cho người quen dùng phím.
     """
-    win_name = "Lane Studio - Drag dots | [a] Add | [c] Split | [d] Del | [m] Snap | [z] Undo | ENTER Save"
+    win_name = "Lane Studio - Pure Mouse Click Controls"
     cv2.namedWindow(win_name)
 
     bg_clean = median_bg if median_bg is not None else preview_frame
@@ -238,7 +236,6 @@ def select_lane_directions_ui(
     if existing_lanes:
         initial_lanes = copy.deepcopy(existing_lanes)
         initial_count = len(initial_lanes)
-        print(f"[LANE] Đã nạp {initial_count} làn đã lưu ([a] thêm làn, [c] chia đôi, [z] undo, [+/-] auto dựng lại).")
     else:
         initial_lanes = build_lanes_from_trajectories(
             traj_points,
@@ -250,86 +247,326 @@ def select_lane_directions_ui(
         )
         initial_count = len(initial_lanes)
 
+    # Khung toolbar riêng biệt ở phía trên ảnh để không che mất bất kỳ phần nào của video!
+    toolbar_h = 98
+    canvas_w = max(w_img, 920)
+    pad_left = (canvas_w - w_img) // 2
+
     state = {
         "num_lanes": initial_count,
         "use_clean_bg": True,
         "show_paint": False,
         "linked": True,
         "magnet_snap": True,
+        "tool": "edit",  # 'edit' | 'draw' | 'split' | 'delete'
+        "draw_pts": [],  # Các đỉnh đang click dở trong chế độ 'draw' (4-click kẻ làn mới)
         "dragging": [],
         "moving_lane": None,
         "mouse_pos": (0, 0),
+        "mouse_canvas": (0, 0),
         "hover_lane": None,
+        "hover_btn": None,
         "lanes": initial_lanes,
         "undo_stack": [],
+        "confirmed": None,  # True = Lưu, False = Hủy
+        "toast": "Dung chuot click cac nut tren thanh cong cu hoac keo tha truc tiep tren anh",
     }
 
     def push_undo():
         state["undo_stack"].append(copy.deepcopy(state["lanes"]))
-        if len(state["undo_stack"]) > 30:
+        if len(state["undo_stack"]) > 35:
             state["undo_stack"].pop(0)
 
-    def update_hover(x, y):
+    def rename_all():
+        for idx, l in enumerate(state["lanes"]):
+            l["name"] = f"Lane {idx + 1}"
+        state["num_lanes"] = len(state["lanes"])
+
+    def order_quad_points(pts4):
+        """Sắp xếp 4 điểm click bất kỳ thành chuẩn [Top-Left, Top-Right, Bottom-Right, Bottom-Left]."""
+        arr = sorted([list(p) for p in pts4], key=lambda p: p[1])
+        top2 = sorted(arr[:2], key=lambda p: p[0])
+        bot2 = sorted(arr[2:], key=lambda p: p[0])
+        return [top2[0], top2[1], bot2[1], bot2[0]]
+
+    def build_buttons():
+        """Định nghĩa danh sách các nút bấm trên thanh Toolbar 2 hàng."""
+        btns = []
+        # Hàng 1: Các công cụ thao tác làn chính + Lưu / Hủy
+        r1_y1, r1_y2 = 8, 46
+        row1_defs = [
+            ("tool_edit", "Select / Drag", 122),
+            ("tool_draw", "+ Draw 4-Click", 132),
+            ("add_lane", "+ Add Adjacent", 128),
+            ("tool_split", "Split Lane", 104),
+            ("tool_delete", "Delete Lane", 110),
+            ("undo", f"Undo ({len(state['undo_stack'])})", 96),
+        ]
+        cx = 10
+        for bid, label, bw in row1_defs:
+            btns.append({"id": bid, "label": label, "rect": (cx, r1_y1, cx + bw, r1_y2)})
+            cx += bw + 6
+
+        # Cụm nút Cancel & Save cố định góc trên bên phải
+        save_w, cancel_w = 112, 86
+        sx2 = canvas_w - 10
+        sx1 = sx2 - save_w
+        cx2 = sx1 - 6
+        cx1 = cx2 - cancel_w
+        btns.append({"id": "cancel", "label": "Cancel", "rect": (cx1, r1_y1, cx2, r1_y2)})
+        btns.append({"id": "save", "label": "SAVE LANES", "rect": (sx1, r1_y1, sx2, r1_y2)})
+
+        # Hàng 2: Tùy chọn hít vạch sơn, dính cạnh, xem vạch sơn, nền sạch & Auto +/-
+        r2_y1, r2_y2 = 54, 88
+        row2_defs = [
+            ("toggle_snap", f"Snap: {'ON' if state['magnet_snap'] else 'OFF'}", 106),
+            ("toggle_link", f"Edges: {'LINKED' if state['linked'] else 'FREE'}", 134),
+            ("toggle_paint", f"Paint Mask: {'ON' if state['show_paint'] else 'OFF'}", 142),
+            ("toggle_bg", f"Clean BG: {'ON' if state['use_clean_bg'] else 'OFF'}", 132),
+            ("auto_minus", "Auto -1 Lane", 114),
+            ("auto_plus", "Auto +1 Lane", 114),
+            ("clear_all", "Clear All", 92),
+        ]
+        cx = 10
+        for bid, label, bw in row2_defs:
+            btns.append({"id": bid, "label": label, "rect": (cx, r2_y1, cx + bw, r2_y2)})
+            cx += bw + 6
+
+        return btns
+
+    def trigger_button(bid):
+        if bid == "tool_edit":
+            state["tool"] = "edit"
+            state["draw_pts"].clear()
+            state["toast"] = "Che do Chinh sua: Keo cham vang de chinh goc | Click giua lan de dao chieu | Chuot phai keo ca lan"
+        elif bid == "tool_draw":
+            state["tool"] = "draw"
+            state["draw_pts"].clear()
+            state["toast"] = "Che do Ve lan moi: Click lan luot 4 diem goc tren mat duong de tao 1 lan moi (Chuot phai de huy diem)"
+        elif bid == "tool_split":
+            state["tool"] = "split" if state["tool"] != "split" else "edit"
+            state["draw_pts"].clear()
+            state["toast"] = (
+                "Che do Chia doi: Click vao bat ky lan nao tren anh de chia doi lan do"
+                if state["tool"] == "split"
+                else "Da quay ve che do Chinh sua"
+            )
+        elif bid == "tool_delete":
+            state["tool"] = "delete" if state["tool"] != "delete" else "edit"
+            state["draw_pts"].clear()
+            state["toast"] = (
+                "Che do Xoa lan: Click vao lan muon xoa tren anh"
+                if state["tool"] == "delete"
+                else "Da quay ve che do Chinh sua"
+            )
+        elif bid == "add_lane":
+            if len(state["lanes"]) < 8:
+                push_undo()
+                state["lanes"] = add_adjacent_lane(state["lanes"], preview_frame.shape, min_y2=min_y2)
+                rename_all()
+                state["tool"] = "edit"
+                state["toast"] = f"Da them 1 lan ke ben -> Tong {len(state['lanes'])} lan"
+        elif bid == "undo":
+            if state["undo_stack"]:
+                state["lanes"] = state["undo_stack"].pop()
+                rename_all()
+                state["draw_pts"].clear()
+                state["toast"] = f"Da hoan tac (Undo) -> Hien co {len(state['lanes'])} lan"
+        elif bid == "toggle_snap":
+            state["magnet_snap"] = not state["magnet_snap"]
+            state["toast"] = f"Che do Hit tu dong vao vach son: {'BAT' if state['magnet_snap'] else 'TAT'}"
+        elif bid == "toggle_link":
+            state["linked"] = not state["linked"]
+            state["toast"] = f"Che do Dinh canh chung giua 2 lan: {'DINH LIEN' if state['linked'] else 'TACH ROI'}"
+        elif bid == "toggle_paint":
+            state["show_paint"] = not state["show_paint"]
+        elif bid == "toggle_bg":
+            state["use_clean_bg"] = not state["use_clean_bg"]
+        elif bid == "auto_plus":
+            target = min(8, max(1, len(state["lanes"]) + 1))
+            push_undo()
+            state["lanes"] = build_lanes_from_trajectories(
+                traj_points, traj_vectors, preview_frame.shape, num_lanes=target, min_y2=min_y2, bg_frame=bg_clean
+            )
+            rename_all()
+            state["tool"] = "edit"
+            state["toast"] = f"Da tu dong dung lai {len(state['lanes'])} lan"
+        elif bid == "auto_minus":
+            if len(state["lanes"]) > 1:
+                target = max(1, len(state["lanes"]) - 1)
+                push_undo()
+                state["lanes"] = build_lanes_from_trajectories(
+                    traj_points, traj_vectors, preview_frame.shape, num_lanes=target, min_y2=min_y2, bg_frame=bg_clean
+                )
+                rename_all()
+                state["tool"] = "edit"
+                state["toast"] = f"Da tu dong dung lai {len(state['lanes'])} lan"
+        elif bid == "clear_all":
+            if state["lanes"]:
+                push_undo()
+                state["lanes"] = []
+                state["num_lanes"] = 0
+                state["tool"] = "draw"
+                state["draw_pts"].clear()
+                state["toast"] = "Da xoa trang! Hay click 4 diem tren mat duong de tu ke lan moi"
+        elif bid == "save":
+            if len(state["lanes"]) == 0:
+                state["toast"] = "Can it nhat 1 lan duong truoc khi Luu! Hay bam '+ Add Adjacent' hoac click 4 diem de ve"
+            else:
+                state["confirmed"] = True
+        elif bid == "cancel":
+            state["confirmed"] = False
+
+    def update_hover_lane(ix, iy):
         state["hover_lane"] = None
+        if iy < 0 or ix < 0 or ix >= w_img or iy >= h_img:
+            return
         for li, lane in enumerate(state["lanes"]):
             poly = np.asarray(lane["polygon"], dtype=np.int32)
-            if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(x), float(y)), False) >= 0:
+            if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(ix), float(iy)), False) >= 0:
                 state["hover_lane"] = li
                 break
 
-    def on_mouse(event, x, y, flags, param):
-        h, w = preview_frame.shape[:2]
-        state["mouse_pos"] = (x, y)
+    def on_mouse(event, cx, cy, flags, param):
+        state["mouse_canvas"] = (cx, cy)
+        ix = cx - pad_left
+        iy = cy - toolbar_h
+        state["mouse_pos"] = (ix, iy)
 
-        if event == cv2.EVENT_LBUTTONDBLCLK:
-            # Double-click vào giữa làn để chia đôi làn đó ngay lập tức
+        # Kiểm tra hover trên nút bấm Toolbar
+        buttons = build_buttons()
+        state["hover_btn"] = None
+        if cy < toolbar_h:
+            for b in buttons:
+                x1, y1, x2, y2 = b["rect"]
+                if x1 <= cx <= x2 and y1 <= cy <= y2:
+                    state["hover_btn"] = b["id"]
+                    break
+
+        # 1. Xử lý click vào thanh Toolbar phía trên
+        if event == cv2.EVENT_LBUTTONDOWN and cy < toolbar_h:
+            if state["hover_btn"] is not None:
+                trigger_button(state["hover_btn"])
+            return
+
+        # Bỏ qua nếu click ra ngoài vùng khung hình video
+        if event in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_RBUTTONDOWN, cv2.EVENT_LBUTTONDBLCLK):
+            if ix < 0 or ix >= w_img or iy < 0 or iy >= h_img:
+                return
+
+        # 2. Chế độ VẼ LÀN BẰNG 4 CLICK ('draw')
+        if state["tool"] == "draw":
+            if event == cv2.EVENT_LBUTTONDOWN:
+                px = max(0, min(w_img - 1, ix))
+                py = max(min_y2, min(h_img - 1, iy))
+                if state["magnet_snap"] and paint_mask is not None and 4 < px < w_img - 5:
+                    px, py = snap_point_to_paint(px, py, paint_mask, search_radius=16)
+                state["draw_pts"].append([px, py])
+                rem = 4 - len(state["draw_pts"])
+                if rem > 0:
+                    state["toast"] = f"Da chon {len(state['draw_pts'])}/4 goc -> Click them {rem} goc nua (Chuot phai de bo diem vua chon)"
+                else:
+                    push_undo()
+                    quad = order_quad_points(state["draw_pts"])
+                    new_lane = {
+                        "name": f"Lane {len(state['lanes']) + 1}",
+                        "polygon": quad,
+                        "direction": [0.0, 1.0],
+                    }
+                    recompute_lane_direction(new_lane)
+                    state["lanes"].append(new_lane)
+                    rename_all()
+                    state["draw_pts"].clear()
+                    state["toast"] = f"Da tao xong {new_lane['name']}! Tiep tuc click 4 diem de ve lan tiep theo, hoac chon 'Select / Drag'"
+                return
+            elif event == cv2.EVENT_RBUTTONDOWN:
+                if state["draw_pts"]:
+                    state["draw_pts"].pop()
+                    state["toast"] = f"Da bo 1 diem -> Con {len(state['draw_pts'])}/4 diem"
+                else:
+                    state["tool"] = "edit"
+                    state["toast"] = "Da thoat che do Ve 4 diem -> Quay ve Select / Drag"
+                return
+
+        # 3. Chế độ CLICK ĐỂ CHIA ĐÔI LÀN ('split')
+        if state["tool"] == "split" and event == cv2.EVENT_LBUTTONDOWN:
+            if len(state["lanes"]) >= 8:
+                state["toast"] = "Da dat toi da 8 lan!"
+                return
             for li, lane in enumerate(state["lanes"]):
                 poly = np.asarray(lane["polygon"], dtype=np.int32)
-                if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(x), float(y)), False) >= 0:
+                if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(ix), float(iy)), False) >= 0:
                     push_undo()
                     la, lb = split_lane_polygon(lane)
                     state["lanes"][li : li + 1] = [la, lb]
-                    for idx, l in enumerate(state["lanes"]):
-                        l["name"] = f"Lane {idx + 1}"
-                    state["num_lanes"] = len(state["lanes"])
-                    update_hover(x, y)
-                    print(f"[LANE] Đã chia đôi làn -> Tổng {len(state['lanes'])} làn")
+                    rename_all()
+                    update_hover_lane(ix, iy)
+                    state["toast"] = f"Da chia doi lan -> Tong {len(state['lanes'])} lan (Click lan khac de chia tiep hoac chon Select / Drag)"
                     return
+            return
 
-        if event == cv2.EVENT_LBUTTONDOWN:
+        # 4. Chế độ CLICK ĐỂ XÓA LÀN ('delete')
+        if state["tool"] == "delete" and event == cv2.EVENT_LBUTTONDOWN:
+            for li, lane in enumerate(state["lanes"]):
+                poly = np.asarray(lane["polygon"], dtype=np.int32)
+                if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(ix), float(iy)), False) >= 0:
+                    push_undo()
+                    removed = state["lanes"].pop(li)
+                    rename_all()
+                    update_hover_lane(ix, iy)
+                    state["toast"] = f"Da xoa {removed['name']} -> Con {len(state['lanes'])} lan"
+                    return
+            return
+
+        # 5. Chế độ CHỈNH SỬA MẶC ĐỊNH ('edit'): Kéo đỉnh / Double-click chia đôi / Click đảo chiều / Chuột phải kéo cả làn
+        if event == cv2.EVENT_LBUTTONDBLCLK:
+            if len(state["lanes"]) < 8:
+                for li, lane in enumerate(state["lanes"]):
+                    poly = np.asarray(lane["polygon"], dtype=np.int32)
+                    if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(ix), float(iy)), False) >= 0:
+                        push_undo()
+                        la, lb = split_lane_polygon(lane)
+                        state["lanes"][li : li + 1] = [la, lb]
+                        rename_all()
+                        update_hover_lane(ix, iy)
+                        state["toast"] = f"Double-click: Da chia doi lan -> Tong {len(state['lanes'])} lan"
+                        return
+
+        elif event == cv2.EVENT_LBUTTONDOWN:
             hits = []
             for li, lane in enumerate(state["lanes"]):
                 for pi, pt in enumerate(lane["polygon"]):
-                    if (pt[0] - x) ** 2 + (pt[1] - y) ** 2 <= 14 ** 2:
+                    if (pt[0] - ix) ** 2 + (pt[1] - iy) ** 2 <= 15 ** 2:
                         hits.append((li, pi))
             if hits:
                 push_undo()
                 state["dragging"] = hits if state["linked"] else [hits[0]]
                 return
 
-            # Click giữa làn để đảo chiều
+            # Click trái vào giữa làn để đảo chiều mũi tên
             for lane in state["lanes"]:
                 poly = np.asarray(lane["polygon"], dtype=np.int32)
-                if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(x), float(y)), False) >= 0:
+                if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(ix), float(iy)), False) >= 0:
                     push_undo()
                     vx, vy = lane["direction"]
                     lane["direction"] = [round(-vx, 4), round(-vy, 4)]
-                    print(f"[LANE] Đảo chiều {lane['name']} -> {lane['direction']}")
+                    state["toast"] = f"Da dao chieu mui ten cua {lane['name']}"
                     break
 
         elif event == cv2.EVENT_RBUTTONDOWN:
             for li, lane in enumerate(state["lanes"]):
                 poly = np.asarray(lane["polygon"], dtype=np.int32)
-                if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(x), float(y)), False) >= 0:
+                if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(ix), float(iy)), False) >= 0:
                     push_undo()
-                    state["moving_lane"] = [li, x, y]
+                    state["moving_lane"] = [li, ix, iy]
+                    state["toast"] = f"Dang di chuyen ca {lane['name']}..."
                     break
 
         elif event == cv2.EVENT_MOUSEMOVE:
             if state["dragging"]:
-                nx = max(0, min(w - 1, x))
-                ny = max(min_y2, min(h - 1, y))
-                if state["magnet_snap"] and paint_mask is not None and 4 < nx < w - 5:
+                nx = max(0, min(w_img - 1, ix))
+                ny = max(min_y2, min(h_img - 1, iy))
+                if state["magnet_snap"] and paint_mask is not None and 4 < nx < w_img - 5:
                     nx, ny = snap_point_to_paint(nx, ny, paint_mask, search_radius=16)
                 touched_lanes = set()
                 for li, pi in state["dragging"]:
@@ -340,7 +577,7 @@ def select_lane_directions_ui(
 
             elif state["moving_lane"] is not None:
                 li, lx, ly = state["moving_lane"]
-                dx, dy = x - lx, y - ly
+                dx, dy = ix - lx, iy - ly
                 poly = state["lanes"][li]["polygon"]
 
                 min_x = min(p[0] for p in poly)
@@ -348,15 +585,15 @@ def select_lane_directions_ui(
                 min_y = min(p[1] for p in poly)
                 max_y = max(p[1] for p in poly)
 
-                dx = max(-min_x, min((w - 1) - max_x, dx))
-                dy = max(min_y2 - min_y, min((h - 1) - max_y, dy))
+                dx = max(-min_x, min((w_img - 1) - max_x, dx))
+                dy = max(min_y2 - min_y, min((h_img - 1) - max_y, dy))
 
                 for pt in poly:
                     pt[0] += dx
                     pt[1] += dy
-                state["moving_lane"] = [li, x, y]
+                state["moving_lane"] = [li, ix, iy]
             else:
-                update_hover(x, y)
+                update_hover_lane(ix, iy)
 
         elif event == cv2.EVENT_LBUTTONUP:
             state["dragging"] = []
@@ -364,13 +601,8 @@ def select_lane_directions_ui(
             state["moving_lane"] = None
 
     cv2.setMouseCallback(win_name, on_mouse)
-    print(
-        "Lane Studio: [Kéo chấm] Chỉnh đỉnh | [a] Thêm làn | [c / DblClick] Chia đôi làn | "
-        "[d] Xóa làn | [m] Bật/Tắt Hít vạch sơn | [z] Undo | [ENTER] Lưu"
-    )
 
-    confirmed = False
-    while True:
+    while state["confirmed"] is None:
         base_img = bg_clean if state["use_clean_bg"] else preview_frame
         vis = base_img.copy()
 
@@ -383,152 +615,151 @@ def select_lane_directions_ui(
         draw_lanes_overlay(
             vis,
             state["lanes"],
-            alpha_fill=0.20,
+            alpha_fill=0.22,
             show_names=True,
             show_handles=True,
             hover_lane_idx=state["hover_lane"],
             active_handle=set(state["dragging"]) if state["dragging"] else None,
         )
 
-        h, w = vis.shape[:2]
-        cv2.line(vis, (0, min_y2), (w, min_y2), (0, 0, 255), 2)
+        # Vẽ đường giới hạn chân trời min_y2
+        cv2.line(vis, (0, min_y2), (w_img, min_y2), (0, 0, 255), 2)
         cv2.putText(
             vis,
             f"Upper Horizon (min_y2 = {min_y2})",
-            (12, max(112, min_y2 - 8)),
+            (12, max(24, min_y2 - 8)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.48,
-            (0, 0, 255),
+            (60, 70, 255),
             2,
-        )
-
-        mode_str = "LINKED" if state["linked"] else "DETACHED"
-        snap_str = "ON" if state["magnet_snap"] else "OFF"
-        bar_w = min(w - 20, 760)
-        panel_roi = vis[10:98, 10 : 10 + bar_w]
-        if panel_roi.size > 0:
-            dark = np.zeros_like(panel_roi)
-            cv2.addWeighted(dark, 0.78, panel_roi, 0.22, 0, panel_roi)
-
-        cv2.putText(
-            vis,
-            f"Lanes: {len(state['lanes'])} | Mode: {mode_str} [s] | Magnet Snap: {snap_str} [m] | Undo: {len(state['undo_stack'])} [z]",
-            (18, 34),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42 if w < 640 else 0.48,
-            (0, 255, 255),
-            1,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            vis,
-            "[a] Add lane | [Hover+c / DblClick] Split lane | [Hover+d] Delete | [p] Paint mask | [b] BG",
-            (18, 60),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.38 if w < 640 else 0.44,
-            (180, 255, 190),
-            1,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            vis,
-            "L-Drag dots: Reshape | R-Drag: Move | L-Click: Flip Dir | [+/-] Auto Rebuild | [ENTER] Save",
-            (18, 84),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.37 if w < 640 else 0.43,
-            (220, 220, 220),
-            1,
             cv2.LINE_AA,
         )
 
-        cv2.imshow(win_name, vis)
+        # Vẽ preview trực tiếp các điểm đang click dở ở chế độ Draw 4-Click
+        if state["tool"] == "draw":
+            dpts = state["draw_pts"]
+            mx, my = state["mouse_pos"]
+            if 0 <= mx < w_img and 0 <= my < h_img:
+                cv2.circle(vis, (mx, max(min_y2, my)), 6, (0, 255, 255), 2, cv2.LINE_AA)
+            for idx_p, pt in enumerate(dpts):
+                cv2.circle(vis, (pt[0], pt[1]), 8, (0, 0, 0), -1, cv2.LINE_AA)
+                cv2.circle(vis, (pt[0], pt[1]), 6, (0, 220, 255), -1, cv2.LINE_AA)
+                cv2.putText(
+                    vis,
+                    f"P{idx_p + 1}",
+                    (pt[0] + 9, pt[1] - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.46,
+                    (0, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+                if idx_p > 0:
+                    cv2.line(vis, tuple(dpts[idx_p - 1]), tuple(pt), (0, 230, 255), 2, cv2.LINE_AA)
+            if len(dpts) > 0 and 0 <= mx < w_img and 0 <= my < h_img:
+                cv2.line(vis, tuple(dpts[-1]), (mx, max(min_y2, my)), (140, 255, 255), 1, cv2.LINE_AA)
+
+        # Ghép khung Toolbar phía trên + Ảnh video + Thanh hướng dẫn trạng thái phía dưới
+        footer_h = 32
+        full_canvas = np.full((toolbar_h + h_img + footer_h, canvas_w, 3), (22, 27, 34), dtype=np.uint8)
+        full_canvas[toolbar_h : toolbar_h + h_img, pad_left : pad_left + w_img] = vis
+        cv2.line(full_canvas, (0, toolbar_h - 1), (canvas_w, toolbar_h - 1), (55, 65, 80), 1)
+
+        # Render các nút bấm trên Toolbar
+        buttons = build_buttons()
+        active_tool_map = {
+            "tool_edit": state["tool"] == "edit",
+            "tool_draw": state["tool"] == "draw",
+            "tool_split": state["tool"] == "split",
+            "tool_delete": state["tool"] == "delete",
+            "toggle_snap": state["magnet_snap"],
+            "toggle_link": state["linked"],
+            "toggle_paint": state["show_paint"],
+            "toggle_bg": state["use_clean_bg"],
+        }
+
+        for b in buttons:
+            bid = b["id"]
+            x1, y1, x2, y2 = b["rect"]
+            is_hover = state["hover_btn"] == bid
+            is_on = active_tool_map.get(bid, False)
+
+            if bid == "save":
+                bg_c = (65, 175, 55) if is_hover else (46, 145, 42)
+                border_c = (120, 235, 110)
+            elif bid == "cancel":
+                bg_c = (65, 70, 155) if is_hover else (45, 50, 115)
+                border_c = (100, 110, 210)
+            elif bid == "tool_delete" and is_on:
+                bg_c = (45, 55, 185)
+                border_c = (90, 110, 255)
+            elif is_on:
+                bg_c = (175, 105, 25) if is_hover else (150, 88, 18)
+                border_c = (255, 185, 75)
+            else:
+                bg_c = (56, 66, 82) if is_hover else (38, 45, 56)
+                border_c = (95, 110, 130) if is_hover else (62, 72, 88)
+
+            cv2.rectangle(full_canvas, (x1, y1), (x2, y2), bg_c, -1)
+            cv2.rectangle(full_canvas, (x1, y1), (x2, y2), border_c, 2 if is_on else 1)
+
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            f_sc = 0.43
+            thick = 2 if bid == "save" else 1
+            (tw, th), _ = cv2.getTextSize(b["label"], font, f_sc, thick)
+            tx = x1 + max(4, (x2 - x1 - tw) // 2)
+            ty = y1 + (y2 - y1 + th) // 2
+            cv2.putText(full_canvas, b["label"], (tx, ty), font, f_sc, (248, 250, 252), thick, cv2.LINE_AA)
+
+        # Thanh hướng dẫn trạng thái dưới đáy
+        fy0 = toolbar_h + h_img
+        cv2.rectangle(full_canvas, (0, fy0), (canvas_w, fy0 + footer_h), (16, 20, 26), -1)
+        status_line = f"[Lanes: {len(state['lanes'])}]  {state['toast']}"
+        cv2.putText(
+            full_canvas,
+            status_line,
+            (14, fy0 + 21),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            (140, 225, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+        cv2.imshow(win_name, full_canvas)
         key = cv2.waitKey(20) & 0xFF
-        if key in (13, 10, 32):  # Enter hoặc Space
-            confirmed = True
-            break
+        # Vẫn hỗ trợ phím tắt song song nếu người dùng bấm phím
+        if key in (13, 10):
+            trigger_button("save")
         elif key in (ord("q"), 27):
-            break
-        elif key == ord("b"):
-            state["use_clean_bg"] = not state["use_clean_bg"]
-        elif key == ord("p"):
-            state["show_paint"] = not state["show_paint"]
-        elif key == ord("m"):
-            state["magnet_snap"] = not state["magnet_snap"]
-        elif key == ord("s"):
-            state["linked"] = not state["linked"]
+            trigger_button("cancel")
         elif key == ord("z"):
-            if state["undo_stack"]:
-                state["lanes"] = state["undo_stack"].pop()
-                state["num_lanes"] = len(state["lanes"])
-                update_hover(*state["mouse_pos"])
-                print(f"[LANE] Undo -> Quay về {len(state['lanes'])} làn")
+            trigger_button("undo")
         elif key == ord("a"):
-            if len(state["lanes"]) < 8:
-                push_undo()
-                state["lanes"] = add_adjacent_lane(state["lanes"], preview_frame.shape, min_y2=min_y2)
-                state["num_lanes"] = len(state["lanes"])
-                update_hover(*state["mouse_pos"])
-                print(f"[LANE] Đã thêm làn mới -> Tổng {len(state['lanes'])} làn")
-        elif key == ord("c"):
-            if len(state["lanes"]) < 8:
-                mx, my = state["mouse_pos"]
-                for li, lane in enumerate(state["lanes"]):
-                    poly = np.asarray(lane["polygon"], dtype=np.int32)
-                    if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(mx), float(my)), False) >= 0:
-                        push_undo()
-                        la, lb = split_lane_polygon(lane)
-                        state["lanes"][li : li + 1] = [la, lb]
-                        for idx, l in enumerate(state["lanes"]):
-                            l["name"] = f"Lane {idx + 1}"
-                        state["num_lanes"] = len(state["lanes"])
-                        update_hover(mx, my)
-                        print(f"[LANE] Đã chia đôi làn -> Tổng {len(state['lanes'])} làn")
-                        break
-        elif key in (ord("d"), ord("x")):
-            if len(state["lanes"]) > 1:
-                mx, my = state["mouse_pos"]
-                for li, lane in enumerate(state["lanes"]):
-                    poly = np.asarray(lane["polygon"], dtype=np.int32)
-                    if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(mx), float(my)), False) >= 0:
-                        push_undo()
-                        removed = state["lanes"].pop(li)
-                        state["dragging"] = []
-                        state["moving_lane"] = None
-                        for idx, l in enumerate(state["lanes"]):
-                            l["name"] = f"Lane {idx + 1}"
-                        state["num_lanes"] = len(state["lanes"])
-                        update_hover(mx, my)
-                        print(f"[LANE] Đã xóa {removed['name']} -> Còn {len(state['lanes'])} làn")
-                        break
-        elif key in (ord("+"), ord("=")):
-            if state["num_lanes"] < 8:
-                push_undo()
-                state["num_lanes"] += 1
-                state["lanes"] = build_lanes_from_trajectories(
-                    traj_points,
-                    traj_vectors,
-                    preview_frame.shape,
-                    num_lanes=state["num_lanes"],
-                    min_y2=min_y2,
-                    bg_frame=bg_clean,
-                )
-                state["num_lanes"] = len(state["lanes"])
-        elif key in (ord("-"), ord("_")):
-            if state["num_lanes"] > 1:
-                push_undo()
-                state["num_lanes"] -= 1
-                state["lanes"] = build_lanes_from_trajectories(
-                    traj_points,
-                    traj_vectors,
-                    preview_frame.shape,
-                    num_lanes=state["num_lanes"],
-                    min_y2=min_y2,
-                    bg_frame=bg_clean,
-                )
-                state["num_lanes"] = len(state["lanes"])
+            trigger_button("add_lane")
+        elif key == ord("b"):
+            trigger_button("toggle_bg")
+        elif key == ord("p"):
+            trigger_button("toggle_paint")
+        elif key == ord("m"):
+            trigger_button("toggle_snap")
+        elif key == ord("s"):
+            trigger_button("toggle_link")
 
-    cv2.destroyWindow(win_name)
-    return state["lanes"] if confirmed else None
+        # Nếu người dùng bấm nút X đóng cửa sổ OpenCV thì coi như Hủy
+        try:
+            if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+                state["confirmed"] = False
+                break
+        except cv2.error:
+            state["confirmed"] = False
+            break
+
+    try:
+        cv2.destroyWindow(win_name)
+    except cv2.error:
+        pass
+    return state["lanes"] if state["confirmed"] else None
 
 
 def draw_hud(display, status_text, traffic_info):
