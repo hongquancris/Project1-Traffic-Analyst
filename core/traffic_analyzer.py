@@ -1185,23 +1185,27 @@ class TrafficAnalyzer:
         fps=30.0,
         lanes=None,
         window_sec=3.0,
-        wrong_way_frames=8,
+        wrong_way_frames=9,
         min_move_px=18.0,
         violation_dir="output/violations",
     ):
         self.fps = fps if fps and fps > 0 else 30.0
         self.wrong_way_frames = wrong_way_frames
+        self.confirm_frames = wrong_way_frames + max(4, int(round(self.fps * 0.15)))
         self.min_move_px = min_move_px
         self.violation_dir = violation_dir
 
-        self.step_frames = max(8, int(round(self.fps * 0.4)))
+        self.step_frames = max(9, int(round(self.fps * 0.4)))
         window_len = max(15, int(round(self.fps * window_sec)))
         self.pcu_window = deque(maxlen=window_len)
         self.speed_window = deque(maxlen=window_len)
 
+        self.frame_tick = 0
         self.ground_history = {}
+        self.last_seen_tick = {}
         self.wrong_way_counts = {}
-        self.wrong_way_ids = set()
+        self.active_wrong_way_ids = set()
+        self.confirmed_wrong_way_ids = set()
         self.saved_violation_ids = set()
 
         self.lanes = []
@@ -1214,17 +1218,20 @@ class TrafficAnalyzer:
             np.asarray(lane["polygon"], dtype=np.int32) if len(lane.get("polygon", [])) >= 3 else None
             for lane in self.lanes
         ]
+        self.ground_history.clear()
+        self.last_seen_tick.clear()
         self.wrong_way_counts.clear()
-        self.wrong_way_ids.clear()
+        self.active_wrong_way_ids.clear()
+        self.confirmed_wrong_way_ids.clear()
 
     def _find_lane_index(self, cx, y2):
         # Ưu tiên làn chứa trực tiếp điểm chạm đất (cx, y2)
         for idx, poly in enumerate(self._lane_polys):
             if poly is not None and cv2.pointPolygonTest(poly, (float(cx), float(y2)), False) >= 0:
                 return idx
-        # Dung sai nhỏ 8px ở sát biên làn để xe chạy đè vạch không bị rớt làn
+        # Dung sai nhỏ 6px ở sát biên làn để xe chạy đè vạch không bị rớt làn
         best_idx = None
-        best_dist = -8.0
+        best_dist = -6.0
         for idx, poly in enumerate(self._lane_polys):
             if poly is None:
                 continue
@@ -1234,7 +1241,72 @@ class TrafficAnalyzer:
                 best_idx = idx
         return best_idx
 
+    def _evaluate_motion_consistency(self, hist, vx, vy, curr_w):
+        """
+        Kiểm tra nhất quán chuyển động qua 3 đoạn con (sub-segments) trong cửa sổ step_frames:
+        Trả về:
+          +1 nếu xe thực sự di chuyển ngược chiều mượt và liên tục trên các đoạn con.
+          -2 nếu xe đang di chuyển xuôi chiều rõ ràng (dùng để tự gỡ nhanh cảnh báo nhiễu).
+          -1 cho các trường hợp đứng yên / chuyển làn ngang / chưa đủ quãng đường.
+        """
+        s = self.step_frames
+        if len(hist) <= s:
+            return 0
+
+        p_start = hist[-1 - s]
+        p_end = hist[-1]
+        ux = p_end[0] - p_start[0]
+        uy = p_end[1] - p_start[1]
+        norm_u = math.hypot(ux, uy)
+        norm_v = math.hypot(vx, vy) or 1.0
+
+        eff_min_move = max(self.min_move_px, 0.42 * curr_w)
+        if norm_u < eff_min_move:
+            return 0
+
+        cos_total = (ux * vx + uy * vy) / (norm_u * norm_v)
+
+        # Chia cửa sổ [t - s .. t] thành 3 chặng con để chống nhiễu nhảy ID / giật bbox
+        i0 = -1 - s
+        i1 = -1 - (2 * s) // 3
+        i2 = -1 - s // 3
+        i3 = -1
+        sub_indices = [(i0, i1), (i1, i2), (i2, i3)]
+
+        reverse_subs = 0
+        forward_subs = 0
+        valid_subs = 0
+        for a_idx, b_idx in sub_indices:
+            pa, pb = hist[a_idx], hist[b_idx]
+            sx = pb[0] - pa[0]
+            sy = pb[1] - pa[1]
+            snorm = math.hypot(sx, sy)
+            if snorm < 2.5:
+                continue
+            valid_subs += 1
+            scos = (sx * vx + sy * vy) / (snorm * norm_v)
+            if scos < -0.55:
+                reverse_subs += 1
+            elif scos > 0.25:
+                forward_subs += 1
+
+        # Đi xuôi chiều rõ rệt -> giảm nhanh bộ đếm lỗi và cho phép tự gỡ cảnh báo
+        if cos_total > 0.50 and forward_subs >= max(1, valid_subs - 1) and reverse_subs == 0:
+            return -2
+
+        # Đi ngược chiều thật sự: góc tổng > ~135 độ (cos < -0.70), ít nhất 2/3 chặng con đi ngược và KHÔNG có chặng con nào đi xuôi
+        if (
+            cos_total < -0.70
+            and valid_subs >= 2
+            and reverse_subs >= max(2, valid_subs - 1)
+            and forward_subs == 0
+        ):
+            return 1
+
+        return -1
+
     def update(self, tracked_vehicles, speeds):
+        self.frame_tick += 1
         if len(self._lane_polys) != len(self.lanes):
             self._lane_polys = [
                 np.asarray(lane["polygon"], dtype=np.int32) if len(lane.get("polygon", [])) >= 3 else None
@@ -1245,7 +1317,9 @@ class TrafficAnalyzer:
         for vid in list(self.ground_history.keys()):
             if vid not in active_ids:
                 self.ground_history.pop(vid, None)
+                self.last_seen_tick.pop(vid, None)
                 self.wrong_way_counts.pop(vid, None)
+                self.active_wrong_way_ids.discard(vid)
 
         active_count = 0
         current_pcu = 0.0
@@ -1264,37 +1338,84 @@ class TrafficAnalyzer:
             current_pcu += PCU_WEIGHTS.get(cls_id, 1.0)
 
             x1, y1, x2, y2 = info["bbox"]
+            w = float(max(1, x2 - x1))
             cx = (x1 + x2) / 2.0
+            cy_ground = float(y2)
+            hits = info.get("hits", 10)
 
-            if vid not in self.ground_history:
-                self.ground_history[vid] = deque(maxlen=self.step_frames + 5)
-            self.ground_history[vid].append((cx, float(y2)))
-
-            lane_idx = self._find_lane_index(cx, y2) if self.lanes else None
+            lane_idx = self._find_lane_index(cx, cy_ground) if self.lanes else None
             if lane_idx is not None:
                 lane_buckets[lane_idx]["count"] += 1
                 if vid in speeds:
                     lane_buckets[lane_idx]["speeds"].append(speeds[vid])
 
-            if lane_idx is not None and len(self.ground_history[vid]) > self.step_frames:
-                lane = self.lanes[lane_idx]
-                old_x, old_y = self.ground_history[vid][-1 - self.step_frames]
-                ux = cx - old_x
-                uy = y2 - old_y
-                norm_u = math.hypot(ux, uy)
-                if norm_u >= self.min_move_px:
-                    vx, vy = lane["direction"]
-                    norm_v = math.hypot(vx, vy) or 1.0
-                    cos_phi = (ux * vx + uy * vy) / (norm_u * norm_v)
-                    if cos_phi < -0.5:
-                        self.wrong_way_counts[vid] = self.wrong_way_counts.get(vid, 0) + 1
-                    else:
-                        self.wrong_way_counts[vid] = max(0, self.wrong_way_counts.get(vid, 0) - 1)
+            # Kiểm tra tính liên tục với điểm lịch sử gần nhất để phát hiện đứt gãy / nhảy ID
+            if vid not in self.ground_history:
+                self.ground_history[vid] = deque(maxlen=self.step_frames + 8)
+            else:
+                prev_pt = self.ground_history[vid][-1]
+                dt_ticks = max(1, self.frame_tick - self.last_seen_tick.get(vid, self.frame_tick - 1))
+                jump_dist = math.hypot(cx - prev_pt[0], cy_ground - prev_pt[1])
+                max_step = max(20.0, 1.30 * max(w, prev_pt[2])) * min(dt_ticks, 4)
 
-                    if self.wrong_way_counts[vid] >= self.wrong_way_frames:
-                        self.wrong_way_ids.add(vid)
+                # Nếu nhảy vọt bất thường hoặc nhảy sang phần đường có mũi tên ngược chiều nhau -> reset lịch sử
+                crossed_opposing = False
+                prev_lane = prev_pt[3]
+                if (
+                    lane_idx is not None
+                    and prev_lane is not None
+                    and 0 <= prev_lane < len(self.lanes)
+                    and prev_lane != lane_idx
+                ):
+                    d_prev = self.lanes[prev_lane]["direction"]
+                    d_curr = self.lanes[lane_idx]["direction"]
+                    if (d_prev[0] * d_curr[0] + d_prev[1] * d_curr[1]) < -0.2:
+                        crossed_opposing = True
 
-            if vid in self.wrong_way_ids:
+                if jump_dist > max_step or crossed_opposing or dt_ticks > 6:
+                    self.ground_history[vid].clear()
+                    self.wrong_way_counts[vid] = 0
+                    if vid not in self.confirmed_wrong_way_ids:
+                        self.active_wrong_way_ids.discard(vid)
+
+            self.ground_history[vid].append((cx, cy_ground, w, lane_idx))
+            self.last_seen_tick[vid] = self.frame_tick
+
+            # Lớp 3: Chỉ chấm điểm ngược chiều khi xe đủ rõ (w >= 20px) và đã theo vết ổn định (hits >= 8)
+            if (
+                lane_idx is not None
+                and w >= 20.0
+                and hits >= 8
+                and len(self.ground_history[vid]) > self.step_frames
+            ):
+                start_lane = self.ground_history[vid][-1 - self.step_frames][3]
+                same_carriageway = True
+                if start_lane is not None and 0 <= start_lane < len(self.lanes) and start_lane != lane_idx:
+                    d0 = self.lanes[start_lane]["direction"]
+                    d1 = self.lanes[lane_idx]["direction"]
+                    same_carriageway = (d0[0] * d1[0] + d0[1] * d1[1]) >= 0.2
+
+                if same_carriageway:
+                    vx, vy = self.lanes[lane_idx]["direction"]
+                    verdict = self._evaluate_motion_consistency(self.ground_history[vid], vx, vy, w)
+                    prev_cnt = self.wrong_way_counts.get(vid, 0)
+                    if verdict == 1:
+                        self.wrong_way_counts[vid] = min(self.confirm_frames + 10, prev_cnt + 1)
+                    elif verdict == -2:
+                        self.wrong_way_counts[vid] = max(0, prev_cnt - 2)
+                    elif verdict == -1:
+                        self.wrong_way_counts[vid] = max(0, prev_cnt - 1)
+
+                    curr_cnt = self.wrong_way_counts.get(vid, 0)
+                    if curr_cnt >= self.wrong_way_frames:
+                        self.active_wrong_way_ids.add(vid)
+                    if curr_cnt >= self.confirm_frames:
+                        self.confirmed_wrong_way_ids.add(vid)
+                    # Lớp 4: Tự động gỡ cảnh báo đỏ nếu xe đang đi xuôi chiều ổn định trở lại (cnt == 0)
+                    if curr_cnt == 0 and vid in self.active_wrong_way_ids:
+                        self.active_wrong_way_ids.discard(vid)
+
+            if vid in self.active_wrong_way_ids:
                 current_wrong_way.add(vid)
                 if lane_idx is not None:
                     lane_buckets[lane_idx]["wrong_way"] = True
@@ -1330,13 +1451,13 @@ class TrafficAnalyzer:
             "status": status,
             "status_color": status_color,
             "wrong_way_ids": current_wrong_way,
-            "total_wrong_way": len(self.wrong_way_ids),
+            "total_wrong_way": len(self.confirmed_wrong_way_ids),
             "lane_stats": lane_stats,
         }
 
     def save_violation_snapshot(self, frame, vid, video_stem):
-        """Lưu ảnh bằng chứng 1 lần duy nhất cho mỗi xe vi phạm ngược chiều."""
-        if vid in self.saved_violation_ids:
+        """Lưu ảnh bằng chứng 1 lần duy nhất khi xe đã được xác nhận chắc chắn vi phạm ngược chiều."""
+        if vid not in self.confirmed_wrong_way_ids or vid in self.saved_violation_ids:
             return None
         os.makedirs(self.violation_dir, exist_ok=True)
         path = os.path.join(self.violation_dir, f"wrong_way_{video_stem}_ID{vid}.jpg")
