@@ -25,19 +25,19 @@ LANE_PALETTE = [
 
 
 def _kmeans_1d(values, k, iters=30):
-    """Phân cụm 1D K-Means thuần NumPy khởi tạo bằng phân vị để tách tâm các làn ổn định."""
+    """Phân cụm 1D K-Means thuần NumPy chia đều khoảng giá trị để tâm các làn phân bố đều, không co cụm."""
     arr = np.asarray(values, dtype=np.float64)
     if len(arr) == 0:
         return np.linspace(0.5 / k, 1.0 - 0.5 / k, k)
 
-    quantiles = np.linspace(100.0 * (0.5 / k), 100.0 * (1.0 - 0.5 / k), k)
-    centers = np.percentile(arr, quantiles).astype(np.float64)
-    # Tránh trùng tâm khi dữ liệu cụm dày ở 1 điểm
-    if len(np.unique(np.round(centers, 5))) < k:
+    lo = float(np.percentile(arr, 3))
+    hi = float(np.percentile(arr, 97))
+    if hi - lo < 1e-4:
         lo, hi = float(np.min(arr)), float(np.max(arr))
-        if hi - lo < 1e-4:
-            return np.linspace(0.5 / k, 1.0 - 0.5 / k, k)
-        centers = np.linspace(lo + 0.5 * (hi - lo) / k, hi - 0.5 * (hi - lo) / k, k)
+    if hi - lo < 1e-4:
+        return np.linspace(0.5 / k, 1.0 - 0.5 / k, k)
+
+    centers = np.linspace(lo + 0.5 * (hi - lo) / k, hi - 0.5 * (hi - lo) / k, k)
 
     for _ in range(iters):
         dists = np.abs(arr[:, None] - centers[None, :])
@@ -380,7 +380,7 @@ def _split_carriageways(u_pts, w_pts, dir_signs, med_vehicle_u_width):
     để tách các nhóm làn riêng biệt, tránh kẻ 1 làn ảo đè lên con lươn.
     """
     n = len(u_pts)
-    if n < 16:
+    if n < 20:
         return [(u_pts, w_pts)]
 
     order = np.argsort(u_pts)
@@ -388,46 +388,59 @@ def _split_carriageways(u_pts, w_pts, dir_signs, med_vehicle_u_width):
     w_sorted = w_pts[order]
     d_sorted = dir_signs[order]
 
-    # 1. Tìm khoảng trống lớn bất thường (dead-zone / con lươn không có xe chạy)
-    # Bỏ qua 8% rìa ngoài cùng để không cắt nhầm xe lẻ ở mép
-    lo_idx = max(3, int(n * 0.12))
-    hi_idx = min(n - 3, int(n * 0.88))
-    if hi_idx > lo_idx + 4:
-        gaps = np.diff(u_sorted[lo_idx:hi_idx])
-        if len(gaps) > 0:
-            best_rel = int(np.argmax(gaps))
-            max_gap = float(gaps[best_rel])
-            split_idx = lo_idx + best_rel + 1
-            # Khoảng cách tâm giữa 2 làn liền kề ~ 1.3-1.6 lần bề rộng xe; nếu gap > 2.35 lần -> có dải phân cách
-            gap_thresh = max(med_vehicle_u_width * 2.35, (u_sorted[-1] - u_sorted[0]) * 0.18)
-            if max_gap >= gap_thresh and split_idx >= 8 and (n - split_idx) >= 8:
-                return [
-                    (u_sorted[:split_idx], w_sorted[:split_idx]),
-                    (u_sorted[split_idx:], w_sorted[split_idx:]),
-                ]
-
-    # 2. Kiểm tra đảo chiều lưu thông rõ rệt giữa nửa trái và nửa phải (đường 2 chiều không có con lươn rộng)
+    # 1. Ưu tiên số 1: Kiểm tra đảo chiều lưu thông rõ rệt giữa phần đường bên trái và bên phải
     valid_dirs = d_sorted != 0
     if np.sum(valid_dirs) >= 16:
-        best_gini = 0.0
+        best_score = 0.0
         best_split = None
-        for idx in range(max(8, int(n * 0.2)), min(n - 8, int(n * 0.8)), max(1, n // 40)):
+        for idx in range(max(8, int(n * 0.18)), min(n - 8, int(n * 0.82)), max(1, n // 45)):
             left_d = d_sorted[:idx][d_sorted[:idx] != 0]
             right_d = d_sorted[idx:][d_sorted[idx:] != 0]
             if len(left_d) < 6 or len(right_d) < 6:
                 continue
             m_left = float(np.mean(left_d))
             m_right = float(np.mean(right_d))
-            # Một bên đa số đi lên (>0.55), bên kia đa số đi xuống (<-0.55) hoặc ngược lại
-            if m_left * m_right < -0.32 and abs(m_left - m_right) >= 1.15:
-                score = abs(m_left - m_right) * min(len(left_d), len(right_d))
-                if score > best_gini:
-                    best_gini = score
+            if m_left * m_right < -0.30 and abs(m_left - m_right) >= 1.15:
+                gap_bonus = max(1.0, float(u_sorted[idx] - u_sorted[idx - 1]))
+                score = abs(m_left - m_right) * min(len(left_d), len(right_d)) * math.sqrt(gap_bonus)
+                if score > best_score:
+                    best_score = score
                     best_split = idx
         if best_split is not None:
+            # Nếu quanh điểm đảo chiều có khoảng trống con lươn lớn nhất thì đặt ranh giới đúng vào con lươn
+            w_lo = max(6, best_split - max(4, n // 12))
+            w_hi = min(n - 6, best_split + max(4, n // 12))
+            if w_hi > w_lo + 1:
+                local_gaps = np.diff(u_sorted[w_lo:w_hi])
+                best_split = w_lo + int(np.argmax(local_gaps)) + 1
             return [
                 (u_sorted[:best_split], w_sorted[:best_split]),
                 (u_sorted[best_split:], w_sorted[best_split:]),
+            ]
+
+    # 2. Tìm dải phân cách cứng / con lươn (dead-zone không có xe chạy) bằng không gian hình học u thay vì phần trăm số điểm
+    u_min = float(np.percentile(u_sorted, 2))
+    u_max = float(np.percentile(u_sorted, 98))
+    total_span = max(1.0, u_max - u_min)
+    # Chỉ xét khoảng trống mà hai bên con lươn đều có ít nhất 10% bề rộng mặt đường và >= 6 mẫu xe
+    inner_lo = u_min + 0.12 * total_span
+    inner_hi = u_max - 0.12 * total_span
+    gaps = np.diff(u_sorted)
+    candidate_splits = []
+    for i, g in enumerate(gaps):
+        if i + 1 < 6 or (n - (i + 1)) < 6:
+            continue
+        mid_gap_u = 0.5 * float(u_sorted[i] + u_sorted[i + 1])
+        if inner_lo <= mid_gap_u <= inner_hi:
+            candidate_splits.append((float(g), i + 1))
+
+    if candidate_splits:
+        max_gap, split_idx = max(candidate_splits, key=lambda item: item[0])
+        gap_thresh = max(med_vehicle_u_width * 1.95, total_span * 0.14)
+        if max_gap >= gap_thresh:
+            return [
+                (u_sorted[:split_idx], w_sorted[:split_idx]),
+                (u_sorted[split_idx:], w_sorted[split_idx:]),
             ]
 
     return [(u_sorted, w_sorted)]
@@ -459,16 +472,9 @@ def _fit_dividers_for_group(u_group, w_group, k_lanes, paint_dividers, med_u_w):
 
     raw_edges = [u_left]
     for i in range(k_lanes - 1):
-        # Tìm điểm mật độ xe thấp nhất (valley) giữa tâm cụm i và i+1
+        # Chia đều ranh giới tại trung điểm giữa tâm cụm i và i+1 để tránh dồn làn hẹp
         c_lo, c_hi = float(centers[i]), float(centers[i + 1])
-        mid = 0.5 * (c_lo + c_hi)
-        between = u_group[(u_group >= c_lo) & (u_group <= c_hi)]
-        if len(between) >= 8 and (c_hi - c_lo) > 12.0:
-            grid = np.linspace(c_lo + 0.22 * (c_hi - c_lo), c_hi - 0.22 * (c_hi - c_lo), 17)
-            bw = max(6.0, 0.16 * (c_hi - c_lo))
-            dens = [float(np.sum(np.exp(-0.5 * ((between - g) / bw) ** 2))) for g in grid]
-            mid = float(grid[int(np.argmin(dens))])
-        raw_edges.append(mid)
+        raw_edges.append(0.5 * (c_lo + c_hi))
     raw_edges.append(u_right)
 
     # Hít (snap) từng ranh giới vào vạch sơn thực tế nếu có vạch sơn mạnh nằm trong bán kính hợp lý
@@ -763,12 +769,53 @@ def build_lanes_from_trajectories(
         groups = _split_carriageways(u_pts, w_pts, dir_signs, med_u_w) if num_lanes >= 2 else [(u_pts, w_pts)]
 
         if len(groups) == 2 and num_lanes >= 2:
-            span_0 = max(30.0, float(np.percentile(groups[0][0], 95) - np.percentile(groups[0][0], 5)))
-            span_1 = max(30.0, float(np.percentile(groups[1][0], 95) - np.percentile(groups[1][0], 5)))
-            k0 = max(1, min(num_lanes - 1, int(round(num_lanes * span_0 / (span_0 + span_1)))))
+            # Mở rộng vùng u của mỗi chiều bằng vạch sơn hoặc tính đối xứng đường đôi qua con lươn (khi 1 chiều vắng xe ở vài làn ngoài)
+            gap_l = float(np.max(groups[0][0]))
+            gap_r = float(np.min(groups[1][0]))
+            gap_mid = 0.5 * (gap_l + gap_r)
+            p_left = [p_u for p_u, _ in paint_dividers if p_u < gap_mid - 15.0]
+            p_right = [p_u for p_u, _ in paint_dividers if p_u > gap_mid + 15.0]
+
+            g0_lo = min([float(np.percentile(groups[0][0], 2)) - 0.55 * med_u_w] + p_left)
+            g0_hi = gap_l + 0.45 * med_u_w
+            g1_lo = gap_r - 0.45 * med_u_w
+            g1_hi = max([float(np.percentile(groups[1][0], 98)) + 0.55 * med_u_w] + p_right)
+
+            span_0 = max(med_u_w, g0_hi - g0_lo)
+            span_1 = max(med_u_w, g1_hi - g1_lo)
+
+            # Nếu đây là quốc lộ / đường đôi có con lươn nằm gần tâm khung hình nhưng 1 bên tạm thời ít xe ở các làn rìa,
+            # dùng bề rộng đối xứng của bên đông xe để khôi phục đủ bề rộng phần đường bên kia!
+            if 0.28 * frame_w <= gap_mid <= 0.72 * frame_w:
+                if span_1 < 0.55 * span_0:
+                    g1_hi = max(g1_hi, g1_lo + span_0 * 0.92)
+                    span_1 = g1_hi - g1_lo
+                elif span_0 < 0.55 * span_1:
+                    g0_lo = min(g0_lo, g0_hi - span_1 * 0.92)
+                    span_0 = g0_hi - g0_lo
+
+            ratio_0 = span_0 / (span_0 + span_1)
+            if num_lanes % 2 == 0 and 0.30 <= ratio_0 <= 0.70:
+                k0 = num_lanes // 2
+            else:
+                k0 = max(1, min(num_lanes - 1, int(round(num_lanes * ratio_0))))
             k1 = num_lanes - k0
-            edges_0 = _fit_dividers_for_group(groups[0][0], groups[0][1], k0, paint_dividers, med_u_w)
-            edges_1 = _fit_dividers_for_group(groups[1][0], groups[1][1], k1, paint_dividers, med_u_w)
+
+            # Bổ sung điểm neo phủ đều trên toàn bề rộng phần đường nếu 1 phía có làn chưa có xe chạy qua
+            u_g0, w_g0 = groups[0][0], groups[0][1]
+            if g0_lo < float(np.min(u_g0)) - 0.6 * med_u_w:
+                anchors = np.linspace(g0_lo + 0.45 * med_u_w, g0_hi - 0.45 * med_u_w, max(9, k0 * 4))
+                u_g0 = np.concatenate([u_g0, anchors])
+                w_g0 = np.concatenate([w_g0, np.full(len(anchors), med_u_w)])
+
+            u_g1, w_g1 = groups[1][0], groups[1][1]
+            if g1_hi > float(np.max(u_g1)) + 0.6 * med_u_w:
+                anchors = np.linspace(g1_lo + 0.45 * med_u_w, g1_hi - 0.45 * med_u_w, max(9, k1 * 4))
+                u_g1 = np.concatenate([u_g1, anchors])
+                w_g1 = np.concatenate([w_g1, np.full(len(anchors), med_u_w)])
+
+            edges_0 = _fit_dividers_for_group(u_g0, w_g0, k0, [p for p in paint_dividers if p[0] < gap_mid], med_u_w)
+            edges_1 = _fit_dividers_for_group(u_g1, w_g1, k1, [p for p in paint_dividers if p[0] > gap_mid], med_u_w)
             # Không cho 2 phần đường đè chồng lên nhau qua con lươn
             if edges_0[-1] > edges_1[0] - 8.0:
                 mid_med = 0.5 * (edges_0[-1] + edges_1[0])
