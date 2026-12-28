@@ -113,8 +113,9 @@ class TrafficDemoApp:
         self.thumb_refs = {}
 
         self.active_video_path = None
+        self.session_id = 0
         self.worker_thread = None
-        self.stop_event = threading.Event()
+        self.worker_stop_event = None
         self.pause_event = threading.Event()
         self.show_lanes_var = tk.BooleanVar(value=True)
         self.frame_queue = queue.Queue(maxsize=2)
@@ -125,6 +126,7 @@ class TrafficDemoApp:
         self.last_frame_size = (1280, 720)
         self.last_scale_box = (0, 0, 1280, 720)
         self.open_editor_requested = False
+        self.editor_open = False
         self.status_banner_state = None
 
         self._build_layout()
@@ -137,7 +139,14 @@ class TrafficDemoApp:
         with self.detector_lock:
             if self.detector is None:
                 self.detector = VehicleDetector(model_path="yolov8n.pt", conf_threshold=0.35)
-            return self.detector
+        app_ref = self
+
+        class _SafeDetectorProxy:
+            def detect(self, frame, min_y2=220):
+                with app_ref.detector_lock:
+                    return app_ref.detector.detect(frame, min_y2=min_y2)
+
+        return _SafeDetectorProxy()
 
     def _build_layout(self):
         # Thanh Header trên cùng
@@ -545,11 +554,22 @@ class TrafficDemoApp:
                 child.configure(bg=bg)
 
     def _stop_worker(self):
-        self.stop_event.set()
+        """
+        Dừng triệt để luồng video/dò làn cũ bằng Event riêng biệt và tăng session_id
+        để mọi khung hình còn sót của video trước bị loại bỏ 100%, không bao giờ đè 2 video lên nhau.
+        """
+        self.session_id += 1
+        self.open_editor_requested = False
+        if self.worker_stop_event is not None:
+            self.worker_stop_event.set()
         self.pause_event.clear()
-        if self.worker_thread is not None and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=2.5)
+
+        old_thread = self.worker_thread
         self.worker_thread = None
+        self.worker_stop_event = None
+        if old_thread is not None and old_thread.is_alive():
+            old_thread.join(timeout=4.0)
+
         while not self.frame_queue.empty():
             try:
                 self.frame_queue.get_nowait()
@@ -561,16 +581,24 @@ class TrafficDemoApp:
             except queue.Empty:
                 break
 
+        self.video_canvas.delete("all")
+        self.current_photo = None
+        self.last_raw_frame = None
+
     def play_video(self, video_path):
-        if not os.path.exists(video_path):
+        if self.editor_open or not os.path.exists(video_path):
             return
         self._stop_worker()
         self.status_banner_state = None
 
+        self.session_id += 1
+        cur_session = self.session_id
+        stop_evt = threading.Event()
+        self.worker_stop_event = stop_evt
+
         self.active_video_path = video_path
         self._update_active_card_style()
 
-        self.stop_event.clear()
         self.pause_event.clear()
         self.btn_pause.configure(text="Tạm dừng", state=tk.NORMAL)
         self.btn_restart.configure(state=tk.NORMAL)
@@ -579,17 +607,21 @@ class TrafficDemoApp:
 
         v_name = os.path.basename(video_path)
         self.kpi_video.configure(text=v_name)
+        self.kpi_status.configure(text="LOADING...", fg="#58a6ff")
+        self.kpi_vehicles.configure(text="0 xe | 0.0 PCU")
+        self.kpi_speed.configure(text="-- km/h")
+        self.kpi_alerts.configure(text="0 vi phạm", fg="#8b949e")
         self.progress_lbl.configure(text=f"Đang khởi tạo {v_name}...", fg=THEME["text_secondary"])
 
         self.worker_thread = threading.Thread(
             target=self._video_worker,
-            args=(video_path,),
+            args=(video_path, cur_session, stop_evt),
             daemon=True,
         )
         self.worker_thread.start()
 
     def restart_current_video(self):
-        if self.active_video_path:
+        if self.active_video_path and not self.editor_open:
             self.play_video(self.active_video_path)
 
     def auto_rebuild_current_lanes(self):
@@ -597,6 +629,8 @@ class TrafficDemoApp:
         Tắt hẳn video đang chạy, hiển thị màn hình thông báo đang tự động dò làn đường,
         và sau khi dò xong giữ ở trạng thái dừng (bắt buộc người dùng click chọn lại video để phát).
         """
+        if self.editor_open:
+            return
         target_video = self.active_video_path
         if not target_video or not os.path.exists(target_video):
             return
@@ -604,7 +638,6 @@ class TrafficDemoApp:
         # 1. Tắt hoàn toàn video đang chạy và hủy trạng thái đang phát
         self._stop_worker()
         self.active_video_path = None
-        self.last_raw_frame = None
         self._update_active_card_style()
 
         # Vô hiệu hóa các nút điều khiển phát video vì video đã bị tắt
@@ -630,11 +663,14 @@ class TrafficDemoApp:
             title_color="#58a6ff",
         )
 
-        # 2. Chạy tiến trình chỉ dò làn & lưu cấu hình (KHÔNG tự phát lại video)
-        self.stop_event.clear()
+        # 2. Chạy tiến trình chỉ dò làn & lưu cấu hình với session_id & stop_evt riêng biệt
+        self.session_id += 1
+        cur_session = self.session_id
+        stop_evt = threading.Event()
+        self.worker_stop_event = stop_evt
         self.worker_thread = threading.Thread(
             target=self._auto_detect_only_worker,
-            args=(target_video,),
+            args=(target_video, cur_session, stop_evt),
             daemon=True,
         )
         self.worker_thread.start()
@@ -665,7 +701,12 @@ class TrafficDemoApp:
         fy = int((event.y - oy) * fh / float(dh))
         self.action_queue.put(("click_vehicle", (fx, fy)))
 
-    def _push_ui_payload(self, payload):
+    def _push_ui_payload(self, payload, session_id, stop_evt=None):
+        if stop_evt is not None and stop_evt.is_set():
+            return
+        if session_id != self.session_id:
+            return
+        payload["session_id"] = session_id
         try:
             self.frame_queue.put_nowait(payload)
         except queue.Full:
@@ -673,12 +714,13 @@ class TrafficDemoApp:
                 self.frame_queue.get_nowait()
             except queue.Empty:
                 pass
-            try:
-                self.frame_queue.put_nowait(payload)
-            except queue.Full:
-                pass
+            if session_id == self.session_id and (stop_evt is None or not stop_evt.is_set()):
+                try:
+                    self.frame_queue.put_nowait(payload)
+                except queue.Full:
+                    pass
 
-    def _auto_detect_only_worker(self, video_path):
+    def _auto_detect_only_worker(self, video_path, session_id, stop_evt):
         """
         Luồng chạy độc lập khi người dùng bấm 'Tự dò lại làn (Auto)':
         Chỉ quét & tự động tìm làn rồi lưu cấu hình, TUYỆT ĐỐI KHÔNG tự mở lại video.
@@ -687,12 +729,15 @@ class TrafficDemoApp:
         try:
             detector = self._get_detector()
         except Exception as exc:
-            self._push_ui_payload({"type": "error", "message": f"Lỗi nạp model YOLO: {exc}"})
+            self._push_ui_payload({"type": "error", "message": f"Lỗi nạp model YOLO: {exc}"}, session_id, stop_evt)
+            return
+
+        if stop_evt.is_set():
             return
 
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
-            self._push_ui_payload({"type": "error", "message": f"Không mở được {video_path}"})
+            self._push_ui_payload({"type": "error", "message": f"Không mở được {video_path}"}, session_id, stop_evt)
             return
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         cap.release()
@@ -702,13 +747,17 @@ class TrafficDemoApp:
         target_k = len(old_lanes) if old_lanes else 3
 
         def on_prog(done_f, total_f, n_pts):
-            if self.stop_event.is_set():
+            if stop_evt.is_set():
                 return
-            self._push_ui_payload({
-                "type": "auto_detect_progress",
-                "video_name": v_name,
-                "text": f"Đang quét mặt đường & quỹ đạo xe: {done_f}/{total_f} frames ({n_pts} mẫu thu thập)...",
-            })
+            self._push_ui_payload(
+                {
+                    "type": "auto_detect_progress",
+                    "video_name": v_name,
+                    "text": f"Đang quét mặt đường & quỹ đạo xe: {done_f}/{total_f} frames ({n_pts} mẫu thu thập)...",
+                },
+                session_id,
+                stop_evt,
+            )
 
         pre = run_precalibration(
             video_path,
@@ -717,8 +766,9 @@ class TrafficDemoApp:
             existing_alpha=cfg.get("alpha"),
             max_scan_frames=180,
             progress_cb=on_prog,
+            stop_event=stop_evt,
         )
-        if self.stop_event.is_set():
+        if stop_evt.is_set():
             return
 
         auto_lanes = build_lanes_from_trajectories(
@@ -728,6 +778,9 @@ class TrafficDemoApp:
             num_lanes=target_k,
             bg_frame=pre["median_bg"],
         )
+        if stop_evt.is_set():
+            return
+
         updates = {
             "alpha": cfg.get("alpha") if cfg.get("alpha") is not None else pre["alpha"],
             "lanes": auto_lanes,
@@ -737,23 +790,30 @@ class TrafficDemoApp:
             updates["intercept"] = round(pre["intercept"], 6)
 
         save_video_config(video_path, updates)
-        self._push_ui_payload({
-            "type": "auto_detect_done",
-            "video_path": video_path,
-            "video_name": v_name,
-            "num_lanes": len(auto_lanes),
-        })
+        self._push_ui_payload(
+            {
+                "type": "auto_detect_done",
+                "video_path": video_path,
+                "video_name": v_name,
+                "num_lanes": len(auto_lanes),
+            },
+            session_id,
+            stop_evt,
+        )
 
-    def _video_worker(self, video_path):
+    def _video_worker(self, video_path, session_id, stop_evt):
         try:
             detector = self._get_detector()
         except Exception as exc:
-            self._push_ui_payload({"type": "error", "message": f"Lỗi nạp model YOLO: {exc}"})
+            self._push_ui_payload({"type": "error", "message": f"Lỗi nạp model YOLO: {exc}"}, session_id, stop_evt)
+            return
+
+        if stop_evt.is_set():
             return
 
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
-            self._push_ui_payload({"type": "error", "message": f"Không mở được {video_path}"})
+            self._push_ui_payload({"type": "error", "message": f"Không mở được {video_path}"}, session_id, stop_evt)
             return
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
@@ -765,12 +825,16 @@ class TrafficDemoApp:
         # Nếu mở một video mới tinh chưa từng có cấu hình làn -> tự động quét lần đầu để có làn chạy
         if not lanes:
             def on_prog(done_f, total_f, n_pts):
-                if self.stop_event.is_set():
+                if stop_evt.is_set():
                     return
-                self._push_ui_payload({
-                    "type": "calib_progress",
-                    "text": f"Đang tự động quét quỹ đạo & dò vạch làn lần đầu: {done_f}/{total_f} frames ({n_pts} mẫu)...",
-                })
+                self._push_ui_payload(
+                    {
+                        "type": "calib_progress",
+                        "text": f"Đang tự động quét quỹ đạo & dò vạch làn lần đầu: {done_f}/{total_f} frames ({n_pts} mẫu)...",
+                    },
+                    session_id,
+                    stop_evt,
+                )
 
             pre = run_precalibration(
                 video_path,
@@ -779,8 +843,9 @@ class TrafficDemoApp:
                 existing_alpha=cfg.get("alpha"),
                 max_scan_frames=180,
                 progress_cb=on_prog,
+                stop_event=stop_evt,
             )
-            if self.stop_event.is_set():
+            if stop_evt.is_set():
                 return
 
             auto_lanes = build_lanes_from_trajectories(
@@ -790,6 +855,9 @@ class TrafficDemoApp:
                 num_lanes=3,
                 bg_frame=pre["median_bg"],
             )
+            if stop_evt.is_set():
+                return
+
             updates = {
                 "alpha": cfg.get("alpha") if cfg.get("alpha") is not None else pre["alpha"],
                 "lanes": auto_lanes,
@@ -800,7 +868,11 @@ class TrafficDemoApp:
             save_video_config(video_path, updates)
             cfg = load_video_config(video_path)
             lanes = cfg.get("lanes", [])
-            self._push_ui_payload({"type": "config_saved", "video_path": video_path, "num_lanes": len(lanes)})
+            self._push_ui_payload(
+                {"type": "config_saved", "video_path": video_path, "num_lanes": len(lanes)},
+                session_id,
+                stop_evt,
+            )
 
         cap = cv2.VideoCapture(video_path)
         tracker = CustomVehicleTracker(max_disappeared=15, max_distance=80, history_len=30)
@@ -832,10 +904,10 @@ class TrafficDemoApp:
 
         frame_interval = 1.0 / min(60.0, max(15.0, fps))
 
-        while not self.stop_event.is_set():
+        while not stop_evt.is_set():
             t0 = time.perf_counter()
 
-            # Xử lý sự kiện click chọn xe hoặc cập nhật làn mới từ Lane Studio
+            # Xử lý sự kiện click chọn xe để hiệu chuẩn góc Alpha
             while not self.action_queue.empty():
                 try:
                     act, data = self.action_queue.get_nowait()
@@ -856,14 +928,12 @@ class TrafficDemoApp:
                         alpha_deg, _ = speed_estimator.set_manual_alpha_from_bbox(bbox)
                         save_video_config(video_path, {"alpha": round(float(alpha_deg), 2)})
                         selected_id = vid
-                elif act == "update_lanes":
-                    analyzer.set_lanes(data)
-                    save_video_config(video_path, {"lanes": data})
-                    self._push_ui_payload({"type": "config_saved", "video_path": video_path, "num_lanes": len(data)})
 
             is_paused = self.pause_event.is_set()
             if not is_paused or current_frame is None:
                 ret, raw = cap.read()
+                if stop_evt.is_set():
+                    break
                 if not ret:
                     # Tự động lặp lại video mượt mà để phục vụ trình chiếu Demo liên tục
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -876,6 +946,8 @@ class TrafficDemoApp:
                 raw = resize_if_needed(raw, max_width=1280, max_height=720)
                 current_frame = stabilizer.stabilize(raw)
                 detections = detector.detect(current_frame, min_y2=220)
+                if stop_evt.is_set():
+                    break
                 tracked = tracker.update(detections)
                 speeds = speed_estimator.update(tracked, current_frame.shape)
                 traffic_info = analyzer.update(tracked, speeds)
@@ -899,15 +971,19 @@ class TrafficDemoApp:
                 analyzer.save_violation_snapshot(display_bgr, vid, video_stem)
 
             display_rgb = cv2.cvtColor(display_bgr, cv2.COLOR_BGR2RGB)
-            self._push_ui_payload({
-                "type": "frame",
-                "rgb": display_rgb,
-                "raw_bgr": current_frame.copy(),
-                "lanes": [dict(l) for l in analyzer.lanes],
-                "traffic": traffic_info,
-                "frame_idx": frame_idx,
-                "total_frames": total_frames,
-            })
+            self._push_ui_payload(
+                {
+                    "type": "frame",
+                    "rgb": display_rgb,
+                    "raw_bgr": current_frame.copy(),
+                    "lanes": [dict(l) for l in analyzer.lanes],
+                    "traffic": traffic_info,
+                    "frame_idx": frame_idx,
+                    "total_frames": total_frames,
+                },
+                session_id,
+                stop_evt,
+            )
 
             elapsed = time.perf_counter() - t0
             sleep_for = (0.04 if is_paused else max(0.002, frame_interval - elapsed))
@@ -922,6 +998,10 @@ class TrafficDemoApp:
                 item = self.frame_queue.get_nowait()
             except queue.Empty:
                 break
+
+            # Chặn tuyệt đối mọi gói tin đến trễ từ phiên video cũ (chống đè 2 video)
+            if item.get("session_id") != self.session_id:
+                continue
 
             m_type = item.get("type")
             if m_type == "frame":
@@ -976,24 +1056,45 @@ class TrafficDemoApp:
         if latest_frame_item is not None and self.active_video_path is not None:
             self._render_to_canvas(latest_frame_item)
 
-        if self.open_editor_requested and self.last_raw_frame is not None and self.active_video_path:
+        if (
+            self.open_editor_requested
+            and not self.editor_open
+            and self.last_raw_frame is not None
+            and self.active_video_path
+        ):
             self.open_editor_requested = False
+            self.editor_open = True
+            editing_video_path = self.active_video_path
+            frame_for_edit = self.last_raw_frame.copy()
             was_paused = self.pause_event.is_set()
             self.pause_event.set()
-            cfg = load_video_config(self.active_video_path)
-            cur_lanes = cfg.get("lanes", [])
-            edited = select_lane_directions_ui(
-                self.last_raw_frame,
-                self.last_raw_frame,
-                [],
-                [],
-                init_lanes=max(1, len(cur_lanes) or 3),
-                existing_lanes=cur_lanes if cur_lanes else None,
-            )
+
+            try:
+                cfg = load_video_config(editing_video_path)
+                cur_lanes = cfg.get("lanes", [])
+                edited = select_lane_directions_ui(
+                    frame_for_edit,
+                    frame_for_edit,
+                    [],
+                    [],
+                    init_lanes=max(1, len(cur_lanes) or 3),
+                    existing_lanes=cur_lanes if cur_lanes else None,
+                )
+            finally:
+                self.editor_open = False
+
             if edited is not None:
-                self.action_queue.put(("update_lanes", edited))
-            if not was_paused:
-                self.pause_event.clear()
+                # Lưu làn mới và KHỞI ĐỘNG CHẠY LẠI VIDEO TỪ ĐẦU (Frame 0)
+                save_video_config(editing_video_path, {"lanes": edited})
+                if editing_video_path in self.card_widgets:
+                    self.card_widgets[editing_video_path]["badge"].configure(
+                        text=f"✓ Đã cấu hình ({len(edited)} làn)",
+                        fg="#3fb950",
+                    )
+                self.play_video(editing_video_path)
+            else:
+                if not was_paused:
+                    self.pause_event.clear()
 
         self.root.after(15, self._poll_ui_queue)
 

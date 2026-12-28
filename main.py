@@ -111,6 +111,7 @@ def run_precalibration(
     max_scan_frames=220,
     min_y2=220,
     progress_cb=None,
+    stop_event=None,
 ):
     """Quét ngầm để gom mẫu hồi quy S_x(y), tạo nền sạch xóa xe và thu quỹ đạo dựng làn."""
     cap = cv2.VideoCapture(video_path)
@@ -133,6 +134,8 @@ def run_precalibration(
     bg_stride = max(1, scan_limit // 26)
 
     for idx in range(scan_limit):
+        if stop_event is not None and stop_event.is_set():
+            break
         ret, raw_frame = cap.read()
         if not ret:
             break
@@ -1076,7 +1079,22 @@ def main():
             if new_lanes is not None:
                 analyzer.set_lanes(new_lanes)
                 save_video_config(args.video, {"lanes": new_lanes})
-                print(f"[SAVED] Đã cập nhật {len(new_lanes)} làn cho {video_name}")
+                # Khởi động chạy lại video từ đầu (giây 0:00) sau khi bấm Save
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                tracker = CustomVehicleTracker(max_disappeared=15, max_distance=80, history_len=30)
+                stabilizer = VideoStabilizer(border_crop_ratio=0.04)
+                speed_estimator = SpeedEstimator(fps=fps)
+                current_cfg = load_video_config(args.video)
+                if current_cfg.get("alpha") is not None:
+                    speed_estimator.set_alpha(current_cfg["alpha"])
+                if current_cfg.get("slope") is not None and current_cfg.get("intercept") is not None:
+                    speed_estimator.set_regression(current_cfg["slope"], current_cfg["intercept"])
+                analyzer = TrafficAnalyzer(fps=fps, lanes=new_lanes)
+                state["tracked"] = {}
+                state["selected_id"] = None
+                state["paused"] = False
+                current_frame = None
+                print(f"[SAVED] Đã lưu {len(new_lanes)} làn và phát lại {video_name} từ đầu!")
 
     cap.release()
     cv2.destroyAllWindows()
