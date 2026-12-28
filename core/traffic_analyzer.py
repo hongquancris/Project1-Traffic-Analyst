@@ -537,8 +537,44 @@ def compute_lane_axis(poly):
     return [ax / norm_a, ay / norm_a], (top_cx, top_cy), (bot_cx, bot_cy)
 
 
+def cycle_lane_direction_mode(lane):
+    """
+    Xoay vòng 3 chế độ chiều lưu thông khi click vào giữa làn:
+    1. Một chiều hướng xuống / lại gần camera (vy >= 0)
+    2. Một chiều hướng lên / ra xa camera (vy < 0)
+    3. Làn đường 2 chiều (two_way = True) -> cho phép xe chạy cả 2 hướng, không báo lỗi ngược chiều!
+    """
+    axis, _, _ = compute_lane_axis(lane["polygon"])
+    # Chuẩn hóa axis_down là chiều có dy >= 0 (đi xuống) và axis_up là chiều có dy < 0 (đi lên)
+    if axis[1] >= 0:
+        dir_down = [round(axis[0], 4), round(axis[1], 4)]
+        dir_up = [round(-axis[0], 4), round(-axis[1], 4)]
+    else:
+        dir_up = [round(axis[0], 4), round(axis[1], 4)]
+        dir_down = [round(-axis[0], 4), round(-axis[1], 4)]
+
+    is_two_way = bool(lane.get("two_way", False))
+    cur_vx, cur_vy = lane.get("direction", dir_down)
+
+    if is_two_way:
+        # Từ 2 chiều -> quay về 1 chiều hướng xuống
+        lane["two_way"] = False
+        lane["direction"] = dir_down
+        return "1 Chieu (Di xuong)"
+    elif cur_vy >= 0:
+        # Từ 1 chiều hướng xuống -> sang 1 chiều hướng lên
+        lane["two_way"] = False
+        lane["direction"] = dir_up
+        return "1 Chieu (Di len)"
+    else:
+        # Từ 1 chiều hướng lên -> sang Làn 2 chiều
+        lane["two_way"] = True
+        lane["direction"] = dir_down
+        return "2 Chieu (Hai huong)"
+
+
 def recompute_lane_direction(lane):
-    """Cập nhật lại vector trục làn khi người dùng kéo thả đỉnh, giữ nguyên chiều lên/xuống."""
+    """Cập nhật lại vector trục làn khi người dùng kéo thả đỉnh, giữ nguyên chiều lên/xuống và cờ two_way."""
     axis, _, _ = compute_lane_axis(lane["polygon"])
     old_vx, old_vy = lane.get("direction", axis)
     dot = old_vx * axis[0] + old_vy * axis[1]
@@ -625,8 +661,9 @@ def split_lane_polygon(lane):
         p_left = [[int(round(tl_x)), y_min], [tm_x, y_min], [bm_x, y_max], [int(round(bl_x)), y_max]]
         p_right = [[tm_x, y_min], [int(round(tr_x)), y_min], [int(round(br_x)), y_max], [bm_x, y_max]]
 
-    lane_a = {"name": lane["name"], "polygon": p_left, "direction": list(lane["direction"])}
-    lane_b = {"name": lane["name"], "polygon": p_right, "direction": list(lane["direction"])}
+    two_way_flag = bool(lane.get("two_way", False))
+    lane_a = {"name": lane["name"], "polygon": p_left, "direction": list(lane["direction"]), "two_way": two_way_flag}
+    lane_b = {"name": lane["name"], "polygon": p_right, "direction": list(lane["direction"]), "two_way": two_way_flag}
     recompute_lane_direction(lane_a)
     recompute_lane_direction(lane_b)
     return lane_a, lane_b
@@ -666,7 +703,12 @@ def add_adjacent_lane(lanes, frame_shape, min_y2=220):
     if tr_x + tw * 0.6 <= w - 8 or br_x + bw * 0.5 <= w - 8:
         poly = clip_lane_quad_to_viewport(tr_x, tr_x + tw, br_x + bw, br_x, y_min, y_max, w, h)
         if len(poly) >= 3:
-            added = {"name": f"Lane {len(new_lanes) + 1}", "polygon": poly, "direction": list(ref["direction"])}
+            added = {
+                "name": f"Lane {len(new_lanes) + 1}",
+                "polygon": poly,
+                "direction": list(ref["direction"]),
+                "two_way": bool(ref.get("two_way", False)),
+            }
             recompute_lane_direction(added)
             new_lanes.append(added)
             return new_lanes
@@ -693,7 +735,12 @@ def add_adjacent_lane(lanes, frame_shape, min_y2=220):
         la, lb = split_lane_polygon(new_lanes[widest_idx])
         new_lanes[widest_idx : widest_idx + 1] = [la, lb]
     else:
-        added = {"name": "Lane 1", "polygon": poly, "direction": list(first["direction"])}
+        added = {
+            "name": "Lane 1",
+            "polygon": poly,
+            "direction": list(first["direction"]),
+            "two_way": bool(first.get("two_way", False)),
+        }
         recompute_lane_direction(added)
         new_lanes.insert(0, added)
 
@@ -914,37 +961,55 @@ def _draw_perspective_dashed_line(img, p_far, p_near, color, base_thickness=2):
         t += dash_dt + gap_dt
 
 
-def _draw_chevron_arrow(img, center, direction, color, scale=1.0):
-    """Vẽ cụm mũi tên chỉ hướng mặt đường sắc nét, dễ nhìn trên nền nhựa đường."""
+def _draw_chevron_arrow(img, center, direction, color, scale=1.0, two_way=False):
+    """Vẽ mũi tên chỉ hướng mặt đường sắc nét (hỗ trợ cả mũi tên 1 chiều và mũi tên 2 đầu cho làn 2 chiều)."""
     cx, cy = float(center[0]), float(center[1])
     vx, vy = float(direction[0]), float(direction[1])
     mag = math.hypot(vx, vy) or 1.0
     vx, vy = vx / mag, vy / mag
     nx, ny = -vy, vx
 
-    len_half = 24.0 * scale
-    wing_back = 13.0 * scale
-    wing_w = 11.0 * scale
+    len_half = (27.0 if two_way else 24.0) * scale
+    wing_back = (11.5 if two_way else 13.0) * scale
+    wing_w = (10.0 if two_way else 11.0) * scale
 
     tail = (int(round(cx - vx * len_half)), int(round(cy - vy * len_half)))
     tip = (int(round(cx + vx * len_half)), int(round(cy + vy * len_half)))
-    left_w = (
+    tip_lw = (
         int(round(tip[0] - vx * wing_back + nx * wing_w)),
         int(round(tip[1] - vy * wing_back + ny * wing_w)),
     )
-    right_w = (
+    tip_rw = (
         int(round(tip[0] - vx * wing_back - nx * wing_w)),
         int(round(tip[1] - vy * wing_back - ny * wing_w)),
     )
 
-    # Đổ bóng trắng/đen tương phản trước khi vẽ màu chính
-    cv2.line(img, tail, tip, (15, 15, 15), max(3, int(round(5 * scale))), cv2.LINE_AA)
-    cv2.line(img, tip, left_w, (15, 15, 15), max(3, int(round(5 * scale))), cv2.LINE_AA)
-    cv2.line(img, tip, right_w, (15, 15, 15), max(3, int(round(5 * scale))), cv2.LINE_AA)
+    tail_lw = (
+        int(round(tail[0] + vx * wing_back + nx * wing_w)),
+        int(round(tail[1] + vy * wing_back + ny * wing_w)),
+    )
+    tail_rw = (
+        int(round(tail[0] + vx * wing_back - nx * wing_w)),
+        int(round(tail[1] + vy * wing_back - ny * wing_w)),
+    )
 
-    cv2.line(img, tail, tip, (255, 255, 255), max(2, int(round(3 * scale))), cv2.LINE_AA)
-    cv2.line(img, tip, left_w, color, max(2, int(round(3 * scale))), cv2.LINE_AA)
-    cv2.line(img, tip, right_w, color, max(2, int(round(3 * scale))), cv2.LINE_AA)
+    # Đổ bóng đen tương phản trước khi vẽ màu chính
+    out_th = max(3, int(round(5 * scale)))
+    in_th = max(2, int(round(3 * scale)))
+
+    cv2.line(img, tail, tip, (15, 15, 15), out_th, cv2.LINE_AA)
+    cv2.line(img, tip, tip_lw, (15, 15, 15), out_th, cv2.LINE_AA)
+    cv2.line(img, tip, tip_rw, (15, 15, 15), out_th, cv2.LINE_AA)
+    if two_way:
+        cv2.line(img, tail, tail_lw, (15, 15, 15), out_th, cv2.LINE_AA)
+        cv2.line(img, tail, tail_rw, (15, 15, 15), out_th, cv2.LINE_AA)
+
+    cv2.line(img, tail, tip, (255, 255, 255), in_th, cv2.LINE_AA)
+    cv2.line(img, tip, tip_lw, color, in_th, cv2.LINE_AA)
+    cv2.line(img, tip, tip_rw, color, in_th, cv2.LINE_AA)
+    if two_way:
+        cv2.line(img, tail, tail_lw, color, in_th, cv2.LINE_AA)
+        cv2.line(img, tail, tail_rw, color, in_th, cv2.LINE_AA)
 
 
 def _extract_side_boundaries(poly):
@@ -1074,9 +1139,12 @@ def draw_lanes_overlay(
                     drawn_shared_pairs.add(pair_key)
                     same_dir = True
                     if 0 <= other_idx < len(lanes):
-                        d1 = lanes[idx]["direction"]
-                        d2 = lanes[other_idx]["direction"]
-                        same_dir = (d1[0] * d2[0] + d1[1] * d2[1]) >= 0.0
+                        if lanes[idx].get("two_way") or lanes[other_idx].get("two_way"):
+                            same_dir = True
+                        else:
+                            d1 = lanes[idx]["direction"]
+                            d2 = lanes[other_idx]["direction"]
+                            same_dir = (d1[0] * d2[0] + d1[1] * d2[1]) >= 0.0
                     if same_dir and not has_alert:
                         _draw_perspective_dashed_line(frame, p1, p2, (245, 245, 245), base_thickness=2)
                     else:
@@ -1108,10 +1176,19 @@ def draw_lanes_overlay(
             cx = int(np.mean(poly[:, 0]))
             cy = int(np.mean(poly[:, 1]))
 
-        _draw_chevron_arrow(frame, (cx, cy + 6), lane["direction"], color, scale=0.85 if w < 650 else 1.0)
+        is_two_way = bool(lane.get("two_way", False))
+        _draw_chevron_arrow(
+            frame,
+            (cx, cy + 6),
+            lane["direction"],
+            color,
+            scale=0.85 if w < 650 else 1.0,
+            two_way=is_two_way,
+        )
 
         if show_names:
-            name_txt = lane.get("name", f"L{idx + 1}")
+            base_name = lane.get("name", f"L{idx + 1}")
+            name_txt = f"{base_name} [2-WAY]" if is_two_way else base_name
             sub_txt = None
             if stat:
                 cnt = stat.get("count", 0)
@@ -1381,8 +1458,12 @@ class TrafficAnalyzer:
             self.ground_history[vid].append((cx, cy_ground, w, lane_idx))
             self.last_seen_tick[vid] = self.frame_tick
 
-            # Lớp 3: Chỉ chấm điểm ngược chiều khi xe đủ rõ (w >= 20px) và đã theo vết ổn định (hits >= 8)
-            if (
+            # Nếu làn được cấu hình là làn 2 chiều (two_way = True) -> hợp lệ cả 2 hướng, không bao giờ báo lỗi ngược chiều!
+            if lane_idx is not None and self.lanes[lane_idx].get("two_way", False):
+                self.wrong_way_counts[vid] = 0
+                if vid not in self.confirmed_wrong_way_ids:
+                    self.active_wrong_way_ids.discard(vid)
+            elif (
                 lane_idx is not None
                 and w >= 20.0
                 and hits >= 8
@@ -1391,9 +1472,10 @@ class TrafficAnalyzer:
                 start_lane = self.ground_history[vid][-1 - self.step_frames][3]
                 same_carriageway = True
                 if start_lane is not None and 0 <= start_lane < len(self.lanes) and start_lane != lane_idx:
-                    d0 = self.lanes[start_lane]["direction"]
-                    d1 = self.lanes[lane_idx]["direction"]
-                    same_carriageway = (d0[0] * d1[0] + d0[1] * d1[1]) >= 0.2
+                    if not (self.lanes[start_lane].get("two_way") or self.lanes[lane_idx].get("two_way")):
+                        d0 = self.lanes[start_lane]["direction"]
+                        d1 = self.lanes[lane_idx]["direction"]
+                        same_carriageway = (d0[0] * d1[0] + d0[1] * d1[1]) >= 0.2
 
                 if same_carriageway:
                     vx, vy = self.lanes[lane_idx]["direction"]

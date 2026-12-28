@@ -12,7 +12,7 @@ Hệ thống phân tích giao thông thông minh từ camera góc cao sử dụn
 2. **Công cụ chỉnh & kẻ làn 100% Thuần Chuột (Pure-Click Lane Studio)**:
    - Thanh công cụ trực quan tích hợp sẵn các nút bấm chuột: **`+ Draw 4-Click`** (click 4 góc bất kỳ trên đường để tự kẻ làn mới), **`+ Add Adjacent`** (thêm làn kế bên), **`Split Lane`** (click để chia đôi làn), **`Delete Lane`** (click xóa làn), **`Undo`**, **`Clear All`**, **`SAVE LANES`** / **`Cancel`**.
    - Các nút bật/tắt nhanh bằng chuột: **`Snap: ON/OFF`** (hít tự động vào tâm vạch sơn), **`Edges: LINKED/FREE`**, **`Paint Mask`**, **`Clean BG`**, **`Auto +/- 1 Lane`**.
-   - Click trái giữa làn để đảo chiều mũi tên, kéo chấm vàng để chỉnh đỉnh, giữ chuột phải kéo di chuyển cả làn.
+   - Click trái giữa làn để xoay vòng **3 chế độ chiều lưu thông** (`1 Chiều đi xuống` $\rightarrow$ `1 Chiều đi lên` $\rightarrow$ `Làn 2 chiều [2-WAY]`), kéo chấm vàng để chỉnh đỉnh, giữ chuột phải kéo di chuyển cả làn. (Chia đôi làn chỉ thực hiện khi bấm nút `Split Lane` trên thanh công cụ).
 3. **Giao diện Live Demo trực quan (`demo_app.py`)**:
    - Màn hình chính hiển thị danh sách toàn bộ video hiện có trong `data/` kèm ảnh thumbnail, độ phân giải, FPS và trạng thái cấu hình làn.
    - Click vào bất kỳ video nào để chạy nhận diện phương tiện, hiển thị vạch làn nét đứt phối cảnh, huy hiệu tốc độ từng làn, mật độ PCU và cảnh báo xe đi ngược chiều theo thời gian thực.

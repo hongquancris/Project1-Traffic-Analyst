@@ -13,6 +13,7 @@ from core.traffic_analyzer import (
     add_adjacent_lane,
     build_lanes_from_trajectories,
     build_paint_mask,
+    cycle_lane_direction_mode,
     draw_lanes_overlay,
     recompute_lane_direction,
     snap_point_to_paint,
@@ -341,7 +342,7 @@ def select_lane_directions_ui(
         if bid == "tool_edit":
             state["tool"] = "edit"
             state["draw_pts"].clear()
-            state["toast"] = "Che do Chinh sua: Keo cham vang de chinh goc | Click giua lan de dao chieu | Chuot phai keo ca lan"
+            state["toast"] = "Chinh sua: Keo cham vang chinh goc | Click giua lan doi 3 che do (Xuong / Len / 2 Chieu) | Chuot phai keo ca lan"
         elif bid == "tool_draw":
             state["tool"] = "draw"
             state["draw_pts"].clear()
@@ -446,20 +447,22 @@ def select_lane_directions_ui(
                     state["hover_btn"] = b["id"]
                     break
 
+        is_left_click = event in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_LBUTTONDBLCLK)
+
         # 1. Xử lý click vào thanh Toolbar phía trên
-        if event == cv2.EVENT_LBUTTONDOWN and cy < toolbar_h:
+        if is_left_click and cy < toolbar_h:
             if state["hover_btn"] is not None:
                 trigger_button(state["hover_btn"])
             return
 
         # Bỏ qua nếu click ra ngoài vùng khung hình video
-        if event in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_RBUTTONDOWN, cv2.EVENT_LBUTTONDBLCLK):
+        if is_left_click or event == cv2.EVENT_RBUTTONDOWN:
             if ix < 0 or ix >= w_img or iy < 0 or iy >= h_img:
                 return
 
         # 2. Chế độ VẼ LÀN BẰNG 4 CLICK ('draw')
         if state["tool"] == "draw":
-            if event == cv2.EVENT_LBUTTONDOWN:
+            if is_left_click:
                 px = max(0, min(w_img - 1, ix))
                 py = max(min_y2, min(h_img - 1, iy))
                 if state["magnet_snap"] and paint_mask is not None and 4 < px < w_img - 5:
@@ -491,8 +494,8 @@ def select_lane_directions_ui(
                     state["toast"] = "Da thoat che do Ve 4 diem -> Quay ve Select / Drag"
                 return
 
-        # 3. Chế độ CLICK ĐỂ CHIA ĐÔI LÀN ('split')
-        if state["tool"] == "split" and event == cv2.EVENT_LBUTTONDOWN:
+        # 3. Chế độ CLICK ĐỂ CHIA ĐÔI LÀN ('split' - chỉ chia khi bấm nút Split Lane trên Toolbar)
+        if state["tool"] == "split" and is_left_click:
             if len(state["lanes"]) >= 8:
                 state["toast"] = "Da dat toi da 8 lan!"
                 return
@@ -509,7 +512,7 @@ def select_lane_directions_ui(
             return
 
         # 4. Chế độ CLICK ĐỂ XÓA LÀN ('delete')
-        if state["tool"] == "delete" and event == cv2.EVENT_LBUTTONDOWN:
+        if state["tool"] == "delete" and is_left_click:
             for li, lane in enumerate(state["lanes"]):
                 poly = np.asarray(lane["polygon"], dtype=np.int32)
                 if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(ix), float(iy)), False) >= 0:
@@ -521,21 +524,8 @@ def select_lane_directions_ui(
                     return
             return
 
-        # 5. Chế độ CHỈNH SỬA MẶC ĐỊNH ('edit'): Kéo đỉnh / Double-click chia đôi / Click đảo chiều / Chuột phải kéo cả làn
-        if event == cv2.EVENT_LBUTTONDBLCLK:
-            if len(state["lanes"]) < 8:
-                for li, lane in enumerate(state["lanes"]):
-                    poly = np.asarray(lane["polygon"], dtype=np.int32)
-                    if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(ix), float(iy)), False) >= 0:
-                        push_undo()
-                        la, lb = split_lane_polygon(lane)
-                        state["lanes"][li : li + 1] = [la, lb]
-                        rename_all()
-                        update_hover_lane(ix, iy)
-                        state["toast"] = f"Double-click: Da chia doi lan -> Tong {len(state['lanes'])} lan"
-                        return
-
-        elif event == cv2.EVENT_LBUTTONDOWN:
+        # 5. Chế độ CHỈNH SỬA MẶC ĐỊNH ('edit'): Kéo đỉnh / Click đổi 3 chiều làn (Xuống -> Lên -> 2 Chiều) / Chuột phải kéo cả làn
+        if is_left_click:
             hits = []
             for li, lane in enumerate(state["lanes"]):
                 for pi, pt in enumerate(lane["polygon"]):
@@ -546,14 +536,13 @@ def select_lane_directions_ui(
                 state["dragging"] = hits if state["linked"] else [hits[0]]
                 return
 
-            # Click trái vào giữa làn để đảo chiều mũi tên
+            # Click trái vào giữa làn để xoay vòng 3 lựa chọn: Đi xuống -> Đi lên -> Làn 2 chiều
             for lane in state["lanes"]:
                 poly = np.asarray(lane["polygon"], dtype=np.int32)
                 if len(poly) >= 3 and cv2.pointPolygonTest(poly, (float(ix), float(iy)), False) >= 0:
                     push_undo()
-                    vx, vy = lane["direction"]
-                    lane["direction"] = [round(-vx, 4), round(-vy, 4)]
-                    state["toast"] = f"Da dao chieu mui ten cua {lane['name']}"
+                    mode_label = cycle_lane_direction_mode(lane)
+                    state["toast"] = f"{lane['name']} -> Chuyen sang che do: {mode_label}"
                     break
 
         elif event == cv2.EVENT_RBUTTONDOWN:
