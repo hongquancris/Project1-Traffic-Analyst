@@ -4,8 +4,8 @@ class VehicleDetector:
     def __init__(self, model_path="yolov8n.pt", conf_threshold=0.35):
         self.model = YOLO(model_path)
         self.conf_threshold = conf_threshold
-        # 2: car, 3: motorcycle, 5: bus, 7: truck
-        self.target_classes = [2, 3, 5, 7]
+        # 2: car, 5: bus, 7: truck
+        self.target_classes = [2, 5, 7]
 
     def detect(self, frame, min_y2=220):
         results = self.model(
